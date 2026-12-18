@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Виртуальные окружения
+.venv/
+venv/
+env/
+
+# Локальные настройки и секреты
+.env
+.env.local
+
+# Локально собираемый индекс (создаётся через build_index.py)
+index/
+
+# Кэш IDE и ОС
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
