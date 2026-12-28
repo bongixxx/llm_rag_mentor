@@ -138,6 +138,34 @@ except rag.RAGError as e:
 python -m unittest discover -s tests -v
 ```
 
+## Серверная часть (Docker + PostgreSQL)
+
+Центральный сервер (`server/`) не требует видеокарты и LM Studio — он хранит аккаунты (`student` / `teacher`), курсы, оригиналы методичек, готовые `index_bundle.zip`, банк вопросов самопроверки и оценки ответов (KPI ≥ 80%). Генерация ответов выполняется локально на ПК студента.
+
+### Запуск через Docker Compose
+
+1. Скопируйте `.env.example` в `.env` и задайте свои пароли и `JWT_SECRET`.
+2. Поднимите PostgreSQL и API-сервер:
+
+```bash
+docker compose up -d --build
+```
+
+3. Для доступа из любых сетей по HTTPS (без белого IP) задайте `CLOUDFLARE_TUNNEL_TOKEN` в `.env` и запустите с профилем `tunnel`:
+
+```bash
+docker compose --profile tunnel up -d
+```
+
+Проверка состояния: `GET http://localhost:8000/api/health`. Документация Swagger: `http://localhost:8000/docs`.
+
+### Основные группы API
+
+- `/api/auth` — регистрация студента (опционально по `INVITE_CODE`), вход (JWT), профиль, управление пользователями (`teacher`).
+- `/api/courses` — CRUD курсов, загрузка/скачивание методичек (`.docx`/`.pdf`/`.pptx`/`.xlsx`), `index-bundle` (`.zip`) и `sync-manifest` для синхронизации десктопного клиента.
+- `/api/courses/{id}/quiz/*`, `/api/quiz/*` — банк вопросов самопроверки, черновики и одобрение (`teacher`), проверка ответов и личные попытки студента.
+- `/api/feedback` — отправка оценок (`1`/`-1` + причина), просмотр отзывов, KPI-статистика (`GET /api/feedback/stats`) и экспорт CSV (`GET /api/feedback/export.csv`).
+
 ## Оценка качества и старый курс ML-01
 
 Материалы предыдущего тестового курса перенесены в `archive/ML-01/`. Для его прогона:
