@@ -18,15 +18,19 @@ from textmatch import phrase_hit
 
 # -------------------------------------------------------------- LM Studio
 
+class RAGError(Exception):
+    """Ошибка работы RAG-ядра (сеть/LM Studio/отсутствующий индекс или материалы)."""
+
+
 def _post(path: str, payload: dict, timeout: int = 900) -> dict:
     try:
         r = requests.post(f"{C.LMSTUDIO_URL}{path}", json=payload, timeout=timeout)
-    except requests.ConnectionError:
-        sys.exit(f"Не удаётся подключиться к LM Studio ({C.LMSTUDIO_URL}). "
-                 "Откройте вкладку Developer и нажмите Start Server.")
+    except requests.ConnectionError as e:
+        raise RAGError(f"Не удаётся подключиться к LM Studio ({C.LMSTUDIO_URL}). "
+                       "Откройте вкладку Developer и нажмите Start Server.") from e
     if not r.ok:
-        sys.exit(f"LM Studio вернула {r.status_code}: {r.text[:300]}\n"
-                 "Проверьте id модели (python list_models.py) и что модель загружена.")
+        raise RAGError(f"LM Studio вернула {r.status_code}: {r.text[:300]}\n"
+                       "Проверьте id модели (python list_models.py) и что модель загружена.")
     return r.json()
 
 
@@ -41,7 +45,7 @@ def embed(texts: list[str], batch: int = 16) -> np.ndarray:
 # --------------------------------------------------------------- нарезка
 
 HEADER_RE = re.compile(r"^(#{1,6})\s+(.*)$", re.M)
-NUM_RE = re.compile(r"^§?\s*(\d+(?:\.\d+)*)\s+(.*)$")
+NUM_RE = re.compile(r"^§?\s*(\d+(?:\.\d+)*)\.?\s+(.*)$")
 
 
 def parse_front_matter(raw: str) -> tuple[dict, str]:
@@ -56,11 +60,54 @@ def parse_front_matter(raw: str) -> tuple[dict, str]:
     return meta, raw
 
 
+def _split_oversized_para(p: str, max_chars: int) -> list[str]:
+    """Дробит абзац длиннее max_chars: md-таблицу — по строкам с повтором заголовка, остальное — по \\n."""
+    lines = p.splitlines()
+    if len(lines) >= 3 and all(ln.lstrip().startswith("|") for ln in lines):
+        header = lines[:2]
+        header_len = sum(len(x) + 1 for x in header)
+        groups: list[str] = []
+        cur = list(header)
+        cur_len = header_len
+        for row in lines[2:]:
+            if len(cur) > 2 and cur_len + len(row) + 1 > max_chars:
+                groups.append("\n".join(cur))
+                cur = list(header)
+                cur_len = header_len
+            cur.append(row)
+            cur_len += len(row) + 1
+        if len(cur) > 2:
+            groups.append("\n".join(cur))
+        return groups or [p]
+
+    if len(lines) > 1:
+        groups = []
+        cur_l: list[str] = []
+        cur_len = 0
+        for ln in lines:
+            if cur_l and cur_len + len(ln) + 1 > max_chars:
+                groups.append("\n".join(cur_l))
+                cur_l = []
+                cur_len = 0
+            cur_l.append(ln)
+            cur_len += len(ln) + 1
+        if cur_l:
+            groups.append("\n".join(cur_l))
+        return groups
+    return [p]
+
+
 def split_long(text: str, max_chars: int) -> list[str]:
     """Режет длинный раздел по абзацам; последний абзац переносится в следующую часть (перекрытие)."""
     if len(text) <= max_chars:
         return [text]
-    paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    raw_paras = [p for p in re.split(r"\n\s*\n", text) if p.strip()]
+    paras: list[str] = []
+    for p in raw_paras:
+        if len(p) > max_chars:
+            paras.extend(_split_oversized_para(p, max_chars))
+        else:
+            paras.append(p)
     parts: list[str] = []
     cur: list[str] = []
     cur_len = 0
@@ -87,11 +134,14 @@ def chunk_document(path) -> list[dict]:
             "course": meta.get("course", ""), "file": path.name}
     heads = list(HEADER_RE.finditer(body))
     chunks: list[dict] = []
+    seen_sections: set[str] = set()
     parent = ""
 
-    def add(section: str, title: str, text: str):
+    def add(section: str, title: str, text: str, idx: int = 0):
+        sec = f"{section}_{idx}" if section in seen_sections else section
+        seen_sections.add(sec)
         for part, piece in enumerate(split_long(text, C.CHUNK_MAX_CHARS)):
-            chunks.append({**base, "id": f"{doc_id}:{section}:{part}", "section": section,
+            chunks.append({**base, "id": f"{doc_id}:{sec}:{part}", "section": sec,
                            "section_title": title, "parent": parent, "part": part, "text": piece})
 
     if not heads:
@@ -110,7 +160,7 @@ def chunk_document(path) -> list[dict]:
             parent = title_raw
         if not text:
             continue
-        add(number or ("intro" if not chunks else f"s{i}"), title, text)
+        add(number or ("intro" if not chunks else f"s{i}"), title, text, idx=i)
     return chunks
 
 
@@ -127,8 +177,8 @@ def ref(c: dict) -> str:
 
 def pretty(c: dict) -> str:
     if c["section"][0].isdigit():
-        return f"{c['doc_id']}, §{c['section']} «{c['section_title']}»"
-    return f"{c['doc_id']}, «{c['section_title']}»"
+        return f"«{c['doc_title']}», §{c['section']} «{c['section_title']}»"
+    return f"«{c['doc_title']}», «{c['section_title']}»"
 
 
 def kb_hash() -> str:
@@ -143,7 +193,7 @@ def kb_hash() -> str:
 def build_index() -> dict:
     files = sorted(C.KB_DIR.glob("*.md"))
     if not files:
-        sys.exit(f"В {C.KB_DIR} нет .md-файлов.")
+        raise RAGError(f"В {C.KB_DIR} нет .md-файлов.")
     chunks: list[dict] = []
     for f in files:
         chunks += chunk_document(f)
@@ -166,7 +216,7 @@ class Index:
     def load(cls) -> "Index":
         p = C.INDEX_DIR
         if not (p / "chunks.json").exists():
-            sys.exit("Индекс не найден. Сначала выполните: python build_index.py")
+            raise RAGError("Индекс не найден. Сначала выполните: python build_index.py")
         meta = json.loads((p / "meta.json").read_text(encoding="utf-8"))
         if meta.get("kb_hash") != kb_hash():
             print("⚠ Файлы в kb/ изменились после построения индекса — выполните python build_index.py",
@@ -187,8 +237,73 @@ class Index:
 
 def build_context(hits) -> str:
     return "\n\n".join(
-        f"[Фрагмент {n}]\nИСТОЧНИК: {ref(c)}\nРаздел: «{c['section_title']}»\n{c['text']}"
+        f"[Фрагмент {n}]\nИСТОЧНИК: {ref(c)}\nДокумент: «{c['doc_title']}»\nРаздел: «{c['section_title']}»\n{c['text']}"
         for n, (_, c) in enumerate(hits, 1))
+
+
+def match_sources(raw_sources, hits) -> tuple[list[dict], list[str]]:
+    """Сопоставляет ссылки модели с реально переданными фрагментами.
+
+    Возвращает (уникальные найденные чанки, список невалидных строк-ссылок).
+    """
+    by_ref: dict[str, dict] = {}
+    by_section_docs: dict[str, dict[str, dict]] = {}
+    for _, c in hits:
+        by_ref.setdefault(ref(c), c)
+        by_section_docs.setdefault(c["section"], {}).setdefault(c["doc_id"], c)
+
+    matched_chunks: list[dict] = []
+    seen_refs: set[str] = set()
+    invalid: list[str] = []
+
+    for src in raw_sources if isinstance(raw_sources, list) else []:
+        src = str(src)
+        found: list[dict] = []
+        for r_, c in by_ref.items():
+            if re.search(re.escape(r_) + r"(?![\d.]*\d)", src):
+                found.append(c)
+        if not found:
+            nums = re.findall(r"§\s*(\d+(?:\.\d+)*)", src) or re.findall(r"\d+(?:\.\d+)+", src)
+            for n in nums:
+                docs = by_section_docs.get(n)
+                if not docs:
+                    continue
+                if len(docs) == 1:
+                    found.append(next(iter(docs.values())))
+                else:
+                    for doc_id, c in docs.items():
+                        if re.search(r"\b" + re.escape(doc_id) + r"\b", src):
+                            found.append(c)
+        if not found:
+            invalid.append(src)
+        for c in found:
+            r_ = ref(c)
+            if r_ not in seen_refs:
+                seen_refs.add(r_)
+                matched_chunks.append(c)
+
+    return matched_chunks, invalid
+
+
+def _merge_hits(primary, secondary, k: int):
+    merged = []
+    seen: set[str] = set()
+    for pair in zip(primary, secondary):
+        for item in pair:
+            cid = item[1]["id"]
+            if cid not in seen:
+                seen.add(cid)
+                merged.append(item)
+                if len(merged) >= k:
+                    return merged
+    for item in [*primary, *secondary]:
+        cid = item[1]["id"]
+        if cid not in seen:
+            seen.add(cid)
+            merged.append(item)
+            if len(merged) >= k:
+                return merged
+    return merged
 
 
 def _call_llm(messages, model: str) -> dict | None:
@@ -207,26 +322,39 @@ def _call_llm(messages, model: str) -> dict | None:
 
 
 def ask(question: str, index: Index, k: int | None = None, min_score: float | None = None,
-        model: str | None = None) -> dict:
+        model: str | None = None, history: list[str] | None = None) -> dict:
     k = k or C.TOP_K
     min_score = C.MIN_SCORE if min_score is None else min_score
     model = model or C.LLM_MODEL
     t0 = time.time()
-    hits = index.search(question, k)
+    prev = [q.strip() for q in (history or []) if q and q.strip()][-C.HISTORY_TURNS:] if C.HISTORY_TURNS > 0 else []
+    hits_primary = index.search(question, k)
+    if prev:
+        hits_hist = index.search(" ".join(prev + [question]), k)
+        hits = _merge_hits(hits_primary, hits_hist, k)
+    else:
+        hits = hits_primary
     res = {"question": question,
            "retrieved": [{"ref": ref(c), "section": c["section"], "score": round(s, 4)} for s, c in hits],
            "top_score": round(max(s for s, _ in hits), 4) if hits else 0.0,
            "gated": False, "status": "error", "answer": "", "evidence": [], "evidence_total": 0,
-           "evidence_ok": 0, "sources": [], "sources_pretty": [], "sources_invalid": [], "flags": []}
+           "evidence_ok": 0, "sources": [], "source_sections": [], "sources_pretty": [],
+           "sources_invalid": [], "flags": [], "model": model, "kb_hash": index.meta.get("kb_hash", "")}
     if not hits or res["top_score"] < min_score:
-      # ворота до LLM: ничего похожего в базе
+        # ворота до LLM: ничего похожего в базе
         res.update(status="not_found", gated=True, latency=round(time.time() - t0, 2))
         return res
 
     course = C.COURSE_NAME or hits[0][1]["course"] or "учебный курс"
+    history_block = (
+        "ПРЕДЫДУЩИЕ ВОПРОСЫ СТУДЕНТА (только чтобы понять, о чём текущий вопрос; это НЕ источник фактов):\n"
+        + "\n".join(f"- {q}" for q in prev) + "\n\n"
+        if prev else ""
+    )
     messages = [
         {"role": "system", "content": SYSTEM_PROMPT.replace("{course}", course)},
-        {"role": "user", "content": USER_TEMPLATE.format(context=build_context(hits), question=question)}]
+        {"role": "user", "content": USER_TEMPLATE.format(
+            context=build_context(hits), history_block=history_block, question=question)}]
     out = _call_llm(messages, model)
     res["latency"] = round(time.time() - t0, 2)
     if out is None or out.get("status") not in ("found", "partial", "not_found"):
@@ -239,25 +367,11 @@ def ask(question: str, index: Index, k: int | None = None, min_score: float | No
     res["answer"] = str(out.get("answer", "")).strip()
 
     # --- проверка ссылок: принимаем только разделы, которые реально были в контексте
-    by_section, by_ref = {}, {}
-    for _, c in hits:
-        by_section.setdefault(c["section"], c)
-        by_ref.setdefault(ref(c), c)
-    cited: list[str] = []
-    raw_sources = out.get("sources", [])
-    for src in raw_sources if isinstance(raw_sources, list) else []:
-        src = str(src)
-        found = [c["section"] for r_, c in by_ref.items() if r_ in src]
-        if not found:
-            nums = re.findall(r"§\s*(\d+(?:\.\d+)*)", src) or re.findall(r"\d+(?:\.\d+)+", src)
-            found = [n for n in nums if n in by_section]
-        if not found:
-            res["sources_invalid"].append(src)
-        for s in found:
-            if s not in cited:
-                cited.append(s)
-    res["sources"] = cited
-    res["sources_pretty"] = [pretty(by_section[s]) for s in cited]
+    matched, invalid = match_sources(out.get("sources", []), hits)
+    res["sources"] = [ref(c) for c in matched]
+    res["source_sections"] = [c["section"] for c in matched]
+    res["sources_pretty"] = [pretty(c) for c in matched]
+    res["sources_invalid"] = invalid
 
     # --- проверка цитат: есть ли они в контексте
     ev = [e for e in out.get("evidence", []) if isinstance(e, str) and e.strip()]
@@ -266,7 +380,7 @@ def ask(question: str, index: Index, k: int | None = None, min_score: float | No
     res["evidence_total"] = len(ev)
     res["evidence_ok"] = sum(1 for e in ev if any(phrase_hit(t, e, 0.8) for t in texts))
 
-    if not cited:
+    if not matched:
         res["flags"].append("NO_SOURCE")
     if not ev:
         res["flags"].append("NO_EVIDENCE")

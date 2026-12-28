@@ -10,6 +10,7 @@ import csv
 import json
 import re
 import statistics as st
+import sys
 import time
 from pathlib import Path
 
@@ -57,7 +58,7 @@ def evaluate(q: dict, res: dict) -> dict:
     if ref_stems:
         ts = set(stems(ans))
         m["ref_recall"] = sum(s in ts for s in ref_stems) / len(ref_stems)
-    cited, expset = set(res["sources"]), set(exp)
+    cited, expset = set(res.get("source_sections", res["sources"])), set(exp)
     m["cit_any"] = bool(cited & expset)
     m["cit_all"] = expset <= cited
 
@@ -99,18 +100,24 @@ def calibration(rows) -> str:
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--questions", default=str(next(C.ROOT.glob("eval/*.json"))))
+    ap.add_argument("--questions", default=None)
     ap.add_argument("--set", default="pilot", help="pilot | all | Q01,Q02,...")
     ap.add_argument("--k", type=int)
     ap.add_argument("--min-score", type=float)
     ap.add_argument("--model")
     a = ap.parse_args()
 
-    qs = json.loads(Path(a.questions).read_text(encoding="utf-8"))
+    q_path = Path(a.questions) if a.questions else next(C.ROOT.glob("eval/*.json"), None)
+    if not q_path or not q_path.exists():
+        sys.exit("Нет файлов в eval/ — передайте --questions <путь к json>")
+    qs = json.loads(q_path.read_text(encoding="utf-8"))
     ids = PILOT if a.set == "pilot" else None if a.set == "all" else [x.strip() for x in a.set.split(",")]
     if ids:
         qs = [q for q in qs if q["id"] in ids]
-    index = rag.Index.load()
+    try:
+        index = rag.Index.load()
+    except rag.RAGError as e:
+        sys.exit(str(e))
     model = a.model or C.LLM_MODEL
     out_dir = C.RESULTS_DIR / time.strftime("%Y%m%d_%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -119,7 +126,10 @@ def main():
 
     rows = []
     for q in qs:
-        res = rag.ask(q["question"], index, k=a.k, min_score=a.min_score, model=a.model)
+        try:
+            res = rag.ask(q["question"], index, k=a.k, min_score=a.min_score, model=a.model)
+        except rag.RAGError as e:
+            sys.exit(str(e))
         m = evaluate(q, res)
         rows.append({"q": q, "res": res, "m": m})
         cov = "—" if m["checks_cov"] is None else f"{m['checks_cov']:.2f}"
