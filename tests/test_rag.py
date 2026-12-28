@@ -1,6 +1,9 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
+
+import numpy as np
 
 import rag
 
@@ -59,6 +62,62 @@ class TestRAGHelpers(unittest.TestCase):
         matched, invalid = rag.match_sources(["D02-2 §1", "§1.2"], hits)
         self.assertEqual(invalid, [])
         self.assertEqual([rag.ref(c) for c in matched], ["D02-2 §1", "D02-1 §1.2"])
+
+    def test_chunk_metadata_and_multiindex_isolation(self):
+        md_a = (
+            "---\n"
+            "doc_id: A1\n"
+            "title: Курс Альфа\n"
+            "course: Альфа\n"
+            "source: course/a.docx\n"
+            "---\n\n"
+            "# Курс Альфа\n\n"
+            "## 1. Насос\n\n"
+            "Давление установки альфа равно 0,25 МПа.\n"
+        )
+        md_b = (
+            "---\n"
+            "doc_id: B1\n"
+            "title: Курс Бета\n"
+            "course: Бета\n"
+            "source: course/b.docx\n"
+            "---\n\n"
+            "# Курс Бета\n\n"
+            "## 1. Регламент\n\n"
+            "Срок ответа по обращению бета равен десяти дням.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            pa = Path(tmp) / "a.md"
+            pb = Path(tmp) / "b.md"
+            pa.write_text(md_a, encoding="utf-8")
+            pb.write_text(md_b, encoding="utf-8")
+            ca = rag.chunk_document(pa, course_id="alpha")
+            cb = rag.chunk_document(pb, course_id="beta")
+
+        self.assertEqual(ca[0]["source"], "course/a.docx")
+        self.assertEqual(ca[0]["course_id"], "alpha")
+        self.assertEqual(cb[0]["course_id"], "beta")
+
+        idx_a = rag.Index(ca, np.array([[1.0, 0.0]], dtype=np.float32), {"kb_hash": "ha"}, course_id="alpha")
+        idx_b = rag.Index(cb, np.array([[0.0, 1.0]], dtype=np.float32), {"kb_hash": "hb"}, course_id="beta")
+        mi = rag.MultiIndex({"alpha": idx_a, "beta": idx_b})
+
+        self.assertEqual(mi.course_ids, ["alpha", "beta"])
+        self.assertEqual(mi.meta["chunks"], 2)
+
+        # BM25 без обращения к LM Studio
+        hits_bm25 = mi.search_bm25("обращению", k=5)
+        self.assertEqual(len(hits_bm25), 1)
+        self.assertEqual(hits_bm25[0][1]["course_id"], "beta")
+
+        # Изоляция по course_ids в hybrid search
+        with mock.patch("rag.embed", return_value=np.array([[1.0, 0.0]], dtype=np.float32)):
+            only_alpha = mi.search("давление", k=5, course_ids=["alpha"])
+            only_beta = mi.search("давление", k=5, course_ids=["beta"])
+        self.assertEqual([c["course_id"] for _, c in only_alpha], ["alpha"])
+        self.assertEqual([c["course_id"] for _, c in only_beta], ["beta"])
+        self.assertIsNotNone(mi.get_chunk(ca[0]["id"], course_id="alpha"))
+        self.assertIsNone(mi.get_chunk(ca[0]["id"], course_id="beta"))
 
 
 if __name__ == "__main__":

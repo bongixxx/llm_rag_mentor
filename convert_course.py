@@ -1,4 +1,4 @@
-"""Конвертация материалов курса (.docx / .pdf) из course/ в Markdown-файлы для kb/.
+"""Конвертация материалов курса (.docx / .pdf / .pptx / .xlsx) из course/ в Markdown-файлы для kb/.
 
 Примеры:
   python convert_course.py
@@ -38,6 +38,15 @@ def _is_generated(md_path: Path) -> bool:
     return bool(re.search(r"^generated_by:\s*convert_course\s*$", m.group(1), re.M))
 
 
+def _format_priority(prefer: str) -> list[str]:
+    base = [f".{prefer}", ".docx", ".pdf", ".pptx", ".xlsx"]
+    seen: list[str] = []
+    for ext in base:
+        if ext not in seen:
+            seen.append(ext)
+    return seen
+
+
 def _collect(src: Path, prefer: str, excludes: list[str]):
     all_files = sorted(
         (p for p in src.rglob("*") if p.is_file()),
@@ -60,28 +69,52 @@ def _collect(src: Path, prefer: str, excludes: list[str]):
         key = (rel.parent, rel.stem)
         by_key.setdefault(key, {})[ext] = p
 
+    priority = _format_priority(prefer)
     chosen: list[Path] = []
     duplicates: list[Path] = []
-    pref_ext = f".{prefer}"
     for key in sorted(by_key, key=lambda k: (k[0].as_posix(), k[1])):
         variants = by_key[key]
-        if pref_ext in variants:
-            pick = variants[pref_ext]
-        else:
-            pick = variants[sorted(variants)[0]]
+        pick = next((variants[e] for e in priority if e in variants), variants[sorted(variants)[0]])
         chosen.append(pick)
-        for ext, p in variants.items():
+        for p in variants.values():
             if p != pick:
                 duplicates.append(p.relative_to(src))
 
     return chosen, excluded, duplicates, unsupported
 
 
+def convert_single_file(path: Path, out_dir: Path, doc_id: str,
+                        course: str = "", source: str | None = None) -> dict:
+    """Конвертирует один файл в {out_dir}/{doc_id}__{stem}.md и возвращает метаданные."""
+    title, body = parse_file(path)
+    ext = path.suffix.lower().lstrip(".")
+    meta = {
+        "doc_id": doc_id,
+        "title": title,
+        "course": course,
+        "source": source if source is not None else path.name,
+        "source_format": ext,
+        "generated_by": "convert_course",
+    }
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_name = f"{doc_id}__{path.stem}.md"
+    out_path = out_dir / out_name
+    out_path.write_text(render_document(meta, body), encoding="utf-8", newline="\n")
+    return {
+        **meta,
+        "out_path": out_path,
+        "out_name": out_name,
+        "chars": len(body),
+        "n_heads": len(HEADER_RE.findall(body)),
+        "n_subheads": len(SUBHEADING_RE.findall(body)),
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Конвертация .docx/.pdf курса в kb/*.md")
+    ap = argparse.ArgumentParser(description="Конвертация .docx/.pdf/.pptx/.xlsx курса в kb/*.md")
     ap.add_argument("--src", type=Path, default=C.COURSE_DIR)
     ap.add_argument("--out", type=Path, default=C.KB_DIR)
-    ap.add_argument("--prefer", choices=("docx", "pdf"), default="docx")
+    ap.add_argument("--prefer", choices=("docx", "pdf", "pptx", "xlsx"), default="docx")
     ap.add_argument("--course", default=C.COURSE_NAME)
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--no-clean", action="store_true")
@@ -115,8 +148,6 @@ def main(argv: list[str] | None = None) -> int:
         for m in COURSE_RE.finditer(body):
             course_votes[m.group(1).strip()] += 1
 
-        n_heads = len(HEADER_RE.findall(body))
-        n_subheads = len(SUBHEADING_RE.findall(body))
         parsed.append({
             "doc_id": doc_id,
             "rel": rel,
@@ -124,8 +155,8 @@ def main(argv: list[str] | None = None) -> int:
             "ext": path.suffix.lower().lstrip("."),
             "title": title,
             "body": body,
-            "n_heads": n_heads,
-            "n_subheads": n_subheads,
+            "n_heads": len(HEADER_RE.findall(body)),
+            "n_subheads": len(SUBHEADING_RE.findall(body)),
         })
 
     course_name = a.course.strip() or (course_votes.most_common(1)[0][0] if course_votes else "")

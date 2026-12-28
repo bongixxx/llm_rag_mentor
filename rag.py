@@ -6,6 +6,7 @@ import json
 import re
 import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import requests
@@ -126,12 +127,14 @@ def split_long(text: str, max_chars: int) -> list[str]:
     return parts
 
 
-def chunk_document(path) -> list[dict]:
+def chunk_document(path, course_id: str = "default") -> list[dict]:
+    path = Path(path)
     raw = path.read_text(encoding="utf-8").replace("\r\n", "\n")
     meta, body = parse_front_matter(raw)
     doc_id = meta.get("doc_id", path.stem)
     base = {"doc_id": doc_id, "doc_title": meta.get("title", path.stem),
-            "course": meta.get("course", ""), "file": path.name}
+            "course": meta.get("course", ""), "course_id": course_id,
+            "source": meta.get("source", ""), "file": path.name}
     heads = list(HEADER_RE.finditer(body))
     chunks: list[dict] = []
     seen_sections: set[str] = set()
@@ -181,45 +184,56 @@ def pretty(c: dict) -> str:
     return f"«{c['doc_title']}», «{c['section_title']}»"
 
 
-def kb_hash() -> str:
+def kb_hash(kb_dir: Path | None = None) -> str:
+    kb_dir = Path(kb_dir) if kb_dir is not None else C.KB_DIR
     h = hashlib.sha256()
-    for f in sorted(C.KB_DIR.glob("*.md")):
+    for f in sorted(kb_dir.glob("*.md")):
         h.update(f.name.encode())
         h.update(f.read_bytes())
     return h.hexdigest()[:16]
 
 # ---------------------------------------------------------------- индекс
 
-def build_index() -> dict:
-    files = sorted(C.KB_DIR.glob("*.md"))
+def build_index(kb_dir: Path | None = None, index_dir: Path | None = None,
+                course_id: str = "default") -> dict:
+    kb_dir = Path(kb_dir) if kb_dir is not None else C.KB_DIR
+    index_dir = Path(index_dir) if index_dir is not None else C.INDEX_DIR
+    files = sorted(kb_dir.glob("*.md"))
     if not files:
-        raise RAGError(f"В {C.KB_DIR} нет .md-файлов.")
+        raise RAGError(f"В {kb_dir} нет .md-файлов.")
     chunks: list[dict] = []
     for f in files:
-        chunks += chunk_document(f)
+        chunks += chunk_document(f, course_id=course_id)
     emb = embed([embed_text(c) for c in chunks])
-    C.INDEX_DIR.mkdir(exist_ok=True)
-    np.save(C.INDEX_DIR / "embeddings.npy", emb)
-    (C.INDEX_DIR / "chunks.json").write_text(json.dumps(chunks, ensure_ascii=False, indent=1), encoding="utf-8")
-    meta = {"kb_hash": kb_hash(), "embed_model": C.EMBED_MODEL, "chunk_max_chars": C.CHUNK_MAX_CHARS,
-            "files": [f.name for f in files], "chunks": len(chunks)}
-    (C.INDEX_DIR / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    index_dir.mkdir(parents=True, exist_ok=True)
+    np.save(index_dir / "embeddings.npy", emb)
+    (index_dir / "chunks.json").write_text(json.dumps(chunks, ensure_ascii=False, indent=1), encoding="utf-8")
+    meta = {"course_id": course_id, "kb_hash": kb_hash(kb_dir), "embed_model": C.EMBED_MODEL,
+            "chunk_max_chars": C.CHUNK_MAX_CHARS, "files": [f.name for f in files], "chunks": len(chunks)}
+    (index_dir / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
     return meta
 
 
 class Index:
-    def __init__(self, chunks, emb, meta):
+    def __init__(self, chunks, emb, meta, course_id: str | None = None):
+        cid = course_id or meta.get("course_id") or "default"
+        self.course_id = cid
+        for c in chunks:
+            c.setdefault("course_id", cid)
+            c.setdefault("source", "")
         self.chunks, self.emb, self.meta = chunks, emb, meta
         self.bm25 = BM25(chunks)
+        self._by_id = {c["id"]: c for c in chunks}
 
     @classmethod
-    def load(cls) -> "Index":
-        p = C.INDEX_DIR
+    def load(cls, index_dir: Path | None = None, kb_dir: Path | None = None) -> "Index":
+        p = Path(index_dir) if index_dir is not None else C.INDEX_DIR
+        kb = Path(kb_dir) if kb_dir is not None else (C.KB_DIR if index_dir is None else None)
         if not (p / "chunks.json").exists():
             raise RAGError("Индекс не найден. Сначала выполните: python build_index.py")
         meta = json.loads((p / "meta.json").read_text(encoding="utf-8"))
-        if meta.get("kb_hash") != kb_hash():
-            print("⚠ Файлы в kb/ изменились после построения индекса — выполните python build_index.py",
+        if kb is not None and kb.exists() and meta.get("kb_hash") != kb_hash(kb):
+            print(f"⚠ Файлы в {kb} изменились после построения индекса — выполните python build_index.py",
                   file=sys.stderr)
         if meta.get("embed_model") != C.EMBED_MODEL:
             print(f"⚠ Индекс построен моделью {meta.get('embed_model')}, а сейчас EMBED_MODEL={C.EMBED_MODEL}. "
@@ -232,6 +246,133 @@ class Index:
         dense = self.emb @ q
         order = fuse(dense, self.bm25.scores(query), k) if C.HYBRID else np.argsort(-dense)[:k]
         return [(float(dense[i]), self.chunks[i]) for i in order]
+
+    def search_bm25(self, query: str, k: int) -> list[tuple[float, dict]]:
+        """Чистый лексический поиск (без обращения к LM Studio)."""
+        lex = self.bm25.scores(query)
+        order = np.argsort(-lex)[:k]
+        return [(float(lex[i]), self.chunks[i]) for i in order if lex[i] > 0]
+
+    def get_chunk(self, chunk_id: str) -> dict | None:
+        return self._by_id.get(chunk_id)
+
+    def get_document_sections(self, doc_id: str) -> list[dict]:
+        return [c for c in self.chunks if c.get("doc_id") == doc_id]
+
+
+class MultiIndex:
+    """Объединение нескольких курсовых индексов с фильтрацией по course_ids."""
+
+    def __init__(self, indexes: dict[str, Index]):
+        self.indexes: dict[str, Index] = {}
+        for cid, idx in indexes.items():
+            for c in idx.chunks:
+                c.setdefault("course_id", cid)
+                c.setdefault("source", "")
+            self.indexes[cid] = idx
+
+    @property
+    def course_ids(self) -> list[str]:
+        return sorted(self.indexes.keys())
+
+    @property
+    def meta(self) -> dict:
+        return {
+            "courses": self.course_ids,
+            "chunks": sum(len(idx.chunks) for idx in self.indexes.values()),
+            "kb_hash": "|".join(f"{cid}:{self.indexes[cid].meta.get('kb_hash', '')}"
+                                for cid in self.course_ids),
+        }
+
+    @classmethod
+    def load_courses(cls, course_ids: list[str] | None = None,
+                     courses_dir: Path | None = None,
+                     fallback_default: bool = True) -> "MultiIndex":
+        cdir = Path(courses_dir) if courses_dir is not None else C.COURSES_DIR
+        indexes: dict[str, Index] = {}
+        if course_ids is not None:
+            for cid in course_ids:
+                idx_dir = cdir / cid / "index"
+                kb_dir = cdir / cid / "kb"
+                if (idx_dir / "chunks.json").exists():
+                    idx = Index.load(idx_dir, kb_dir if kb_dir.exists() else None)
+                    idx.course_id = cid
+                    for c in idx.chunks:
+                        c["course_id"] = cid
+                    indexes[cid] = idx
+                elif cid == "default" and fallback_default and (C.INDEX_DIR / "chunks.json").exists():
+                    indexes["default"] = Index.load(C.INDEX_DIR, C.KB_DIR)
+                else:
+                    raise RAGError(f"Индекс курса «{cid}» не найден ({idx_dir}).")
+            return cls(indexes)
+
+        if cdir.exists():
+            for sub in sorted(cdir.iterdir()):
+                idx_dir = sub / "index"
+                if sub.is_dir() and (idx_dir / "chunks.json").exists():
+                    kb_dir = sub / "kb"
+                    idx = Index.load(idx_dir, kb_dir if kb_dir.exists() else None)
+                    idx.course_id = sub.name
+                    for c in idx.chunks:
+                        c["course_id"] = sub.name
+                    indexes[sub.name] = idx
+        if not indexes and fallback_default and (C.INDEX_DIR / "chunks.json").exists():
+            indexes["default"] = Index.load(C.INDEX_DIR, C.KB_DIR)
+        if not indexes:
+            raise RAGError("Индексы курсов не найдены. Сначала выполните: python build_index.py")
+        return cls(indexes)
+
+    def _active(self, course_ids: list[str] | None = None) -> list[Index]:
+        if course_ids is None:
+            return [self.indexes[cid] for cid in self.course_ids]
+        return [self.indexes[cid] for cid in course_ids if cid in self.indexes]
+
+    def search(self, query: str, k: int, course_ids: list[str] | None = None):
+        active = self._active(course_ids)
+        if not active:
+            return []
+        q = embed([query])[0]
+        all_chunks: list[dict] = []
+        dense_parts: list[np.ndarray] = []
+        lex_parts: list[np.ndarray] = []
+        for idx in active:
+            all_chunks.extend(idx.chunks)
+            dense_parts.append(idx.emb @ q)
+            lex_parts.append(idx.bm25.scores(query))
+        dense = np.concatenate(dense_parts) if dense_parts else np.array([], dtype=np.float32)
+        lex = np.concatenate(lex_parts) if lex_parts else np.array([], dtype=np.float32)
+        order = fuse(dense, lex, k) if C.HYBRID else np.argsort(-dense)[:k]
+        return [(float(dense[i]), all_chunks[i]) for i in order]
+
+    def search_bm25(self, query: str, k: int,
+                    course_ids: list[str] | None = None) -> list[tuple[float, dict]]:
+        active = self._active(course_ids)
+        if not active:
+            return []
+        hits: list[tuple[float, dict]] = []
+        for idx in active:
+            hits.extend(idx.search_bm25(query, k))
+        hits.sort(key=lambda x: x[0], reverse=True)
+        return hits[:k]
+
+    def get_chunk(self, chunk_id: str, course_id: str | None = None) -> dict | None:
+        if course_id is not None:
+            idx = self.indexes.get(course_id)
+            return idx.get_chunk(chunk_id) if idx else None
+        for idx in self.indexes.values():
+            ch = idx.get_chunk(chunk_id)
+            if ch is not None:
+                return ch
+        return None
+
+    def get_document_sections(self, doc_id: str, course_id: str | None = None) -> list[dict]:
+        if course_id is not None:
+            idx = self.indexes.get(course_id)
+            return idx.get_document_sections(doc_id) if idx else []
+        out: list[dict] = []
+        for idx in self.indexes.values():
+            out.extend(idx.get_document_sections(doc_id))
+        return out
 
 # ----------------------------------------------------------------- ответ
 
@@ -321,25 +462,37 @@ def _call_llm(messages, model: str) -> dict | None:
     return None
 
 
-def ask(question: str, index: Index, k: int | None = None, min_score: float | None = None,
-        model: str | None = None, history: list[str] | None = None) -> dict:
+def ask(question: str, index: Index | MultiIndex, k: int | None = None, min_score: float | None = None,
+        model: str | None = None, history: list[str] | None = None,
+        course_ids: list[str] | None = None) -> dict:
     k = k or C.TOP_K
     min_score = C.MIN_SCORE if min_score is None else min_score
     model = model or C.LLM_MODEL
     t0 = time.time()
     prev = [q.strip() for q in (history or []) if q and q.strip()][-C.HISTORY_TURNS:] if C.HISTORY_TURNS > 0 else []
-    hits_primary = index.search(question, k)
+
+    def _search(q_text: str):
+        if isinstance(index, MultiIndex):
+            return index.search(q_text, k, course_ids=course_ids)
+        return index.search(q_text, k)
+
+    hits_primary = _search(question)
     if prev:
-        hits_hist = index.search(" ".join(prev + [question]), k)
+        hits_hist = _search(" ".join(prev + [question]))
         hits = _merge_hits(hits_primary, hits_hist, k)
     else:
         hits = hits_primary
     res = {"question": question,
-           "retrieved": [{"ref": ref(c), "section": c["section"], "score": round(s, 4)} for s, c in hits],
+           "retrieved": [{"ref": ref(c), "section": c["section"], "score": round(s, 4),
+                          "course_id": c.get("course_id", "default"),
+                          "doc_id": c.get("doc_id", ""), "doc_title": c.get("doc_title", ""),
+                          "section_title": c.get("section_title", ""), "chunk_id": c.get("id", "")}
+                         for s, c in hits],
            "top_score": round(max(s for s, _ in hits), 4) if hits else 0.0,
            "gated": False, "status": "error", "answer": "", "evidence": [], "evidence_total": 0,
            "evidence_ok": 0, "sources": [], "source_sections": [], "sources_pretty": [],
-           "sources_invalid": [], "flags": [], "model": model, "kb_hash": index.meta.get("kb_hash", "")}
+           "sources_detail": [], "sources_invalid": [], "flags": [],
+           "model": model, "kb_hash": index.meta.get("kb_hash", "")}
     if not hits or res["top_score"] < min_score:
         # ворота до LLM: ничего похожего в базе
         res.update(status="not_found", gated=True, latency=round(time.time() - t0, 2))
@@ -371,6 +524,20 @@ def ask(question: str, index: Index, k: int | None = None, min_score: float | No
     res["sources"] = [ref(c) for c in matched]
     res["source_sections"] = [c["section"] for c in matched]
     res["sources_pretty"] = [pretty(c) for c in matched]
+    res["sources_detail"] = [
+        {
+            "ref": ref(c),
+            "pretty": pretty(c),
+            "course_id": c.get("course_id", "default"),
+            "doc_id": c.get("doc_id", ""),
+            "doc_title": c.get("doc_title", ""),
+            "section": c.get("section", ""),
+            "section_title": c.get("section_title", ""),
+            "chunk_id": c.get("id", ""),
+            "source": c.get("source", ""),
+        }
+        for c in matched
+    ]
     res["sources_invalid"] = invalid
 
     # --- проверка цитат: есть ли они в контексте

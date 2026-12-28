@@ -8,6 +8,7 @@ KB_DIR = Path(os.getenv("KB_DIR", ROOT / "kb"))              # сюда клад
 INDEX_DIR = Path(os.getenv("INDEX_DIR", ROOT / "index"))     # сюда пишется индекс (создаётся build_index.py)
 RESULTS_DIR = ROOT / "results"                               # отчёты прогона
 DATA_DIR = ROOT / "data"                                     # локальные данные пользователя (история диалогов)
+COURSES_DIR = Path(os.getenv("COURSES_DIR", DATA_DIR / "courses"))  # мультикурсовое хранилище <course_id>/{kb,index,files}
 HISTORY_DB = Path(os.getenv("HISTORY_DB", DATA_DIR / "history.sqlite3"))
 
 LMSTUDIO_URL = os.getenv("LMSTUDIO_URL", "http://localhost:1234/v1")   # локальный сервер LM Studio
