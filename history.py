@@ -252,6 +252,7 @@ class ChatHistory:
         meta = {
             "retrieved": res.get("retrieved", []),
             "sources_detail": res.get("sources_detail", []),
+            "evidence": res.get("evidence", []),
             "flags": res.get("flags", []),
             "top_score": res.get("top_score"),
             "gated": res.get("gated", False),
