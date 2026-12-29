@@ -3,9 +3,12 @@ import os
 from pathlib import Path
 
 ROOT = Path(__file__).parent
-KB_DIR = ROOT / "kb"            # сюда кладём .md-документы базы знаний
-INDEX_DIR = ROOT / "index"      # сюда пишется индекс (создаётся build_index.py)
-RESULTS_DIR = ROOT / "results"  # отчёты прогона
+COURSE_DIR = Path(os.getenv("COURSE_DIR", ROOT / "course"))  # исходные .docx / .pdf курса
+KB_DIR = Path(os.getenv("KB_DIR", ROOT / "kb"))              # сюда кладём .md-документы базы знаний
+INDEX_DIR = Path(os.getenv("INDEX_DIR", ROOT / "index"))     # сюда пишется индекс (создаётся build_index.py)
+RESULTS_DIR = ROOT / "results"                               # отчёты прогона
+DATA_DIR = ROOT / "data"                                     # локальные данные пользователя (история диалогов)
+HISTORY_DB = Path(os.getenv("HISTORY_DB", DATA_DIR / "history.sqlite3"))
 
 LMSTUDIO_URL = os.getenv("LMSTUDIO_URL", "http://localhost:1234/v1")   # локальный сервер LM Studio
 LLM_MODEL = os.getenv("LLM_MODEL", "qwen3.5-9b-instruct")   # ТОЧНЫЙ id из `python list_models.py`
@@ -15,4 +18,9 @@ CHUNK_MAX_CHARS = int(os.getenv("CHUNK_MAX_CHARS", "1500"))  # длинные р
 TOP_K = int(os.getenv("TOP_K", "5"))                         # сколько фрагментов отдаём модели
 MIN_SCORE = float(os.getenv("MIN_SCORE", "0.30"))            # порог релевантности (калибруется по отчёту!)
 COURSE_NAME = os.getenv("COURSE_NAME", "")                   # если пусто — берётся из front matter документа
-HYBRID = os.getenv("HYBRID","1") == "1"
+HYBRID = os.getenv("HYBRID", "1") == "1"
+HISTORY_TURNS = int(os.getenv("HISTORY_TURNS", "2"))         # сколько предыдущих вопросов учитывать (0 — выкл)
+INGEST_EXCLUDE = [p for p in os.getenv(
+    "INGEST_EXCLUDE",
+    "*Исходные_ответы_для_анализа*;*Вопросы_для_проверки*",
+).split(";") if p]
