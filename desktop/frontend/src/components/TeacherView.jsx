@@ -29,9 +29,34 @@ export function TeacherView({ courses, onCoursesChanged }) {
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
   const [err, setErr] = useState("");
+  const [toast, setToast] = useState(null); // { type: "ok" | "err", text: string }
+  const toastTimerRef = useRef(null);
   const fileInputRef = useRef(null);
 
   const remoteCourses = courses.filter((c) => c.remote);
+  const selectedCourse = remoteCourses.find((c) => c.id === selectedId) || null;
+
+  function notify(type, text) {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+      toastTimerRef.current = null;
+    }
+    if (type === "ok") {
+      setMsg(text);
+      setErr("");
+      toastTimerRef.current = setTimeout(() => setToast(null), 6000);
+    } else {
+      setErr(text);
+      setMsg("");
+    }
+    setToast({ type, text });
+  }
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (!selectedId && remoteCourses.length > 0) {
@@ -74,10 +99,10 @@ export function TeacherView({ courses, onCoursesChanged }) {
       setNewTitle("");
       setNewDesc("");
       setSelectedId(created.id);
-      setMsg(`Курс «${created.title}» создан.`);
       await onCoursesChanged();
+      notify("ok", `Курс «${created.title}» (${created.id}) успешно создан и сохранён на сервере.`);
     } catch (e2) {
-      setErr(e2.message);
+      notify("err", `Ошибка создания курса: ${e2.message}`);
     } finally {
       setBusy(false);
     }
@@ -88,15 +113,28 @@ export function TeacherView({ courses, onCoursesChanged }) {
     setBusy(true);
     setErr("");
     setMsg("");
+    let okCount = 0;
+    const failed = [];
     try {
       for (const f of fileList) {
-        await api.teacherUploadFile(selectedId, f);
+        try {
+          await api.teacherUploadFile(selectedId, f);
+          okCount += 1;
+        } catch (e2) {
+          failed.push(`${f.name}: ${e2.message}`);
+        }
       }
       setFiles(await api.listCourseFiles(selectedId));
       await onCoursesChanged();
-      setMsg(`Загружено файлов: ${fileList.length}.`);
+      if (failed.length === 0) {
+        notify("ok", `Успешно загружено файлов на сервер: ${okCount}.`);
+      } else if (okCount > 0) {
+        notify("err", `Загружено: ${okCount}, ошибки (${failed.length}): ${failed.join("; ")}`);
+      } else {
+        notify("err", `Не удалось загрузить файлы: ${failed.join("; ")}`);
+      }
     } catch (e2) {
-      setErr(e2.message);
+      notify("err", `Ошибка загрузки файлов: ${e2.message}`);
     } finally {
       setBusy(false);
     }
@@ -109,10 +147,10 @@ export function TeacherView({ courses, onCoursesChanged }) {
     setMsg("");
     try {
       const res = await api.teacherBuildIndex(selectedId);
-      setMsg(`Индекс собран и загружен: ${res.chunks_count} фрагментов из ${res.converted_files} файлов.`);
       await onCoursesChanged();
+      notify("ok", `Индекс собран и загружен: ${res.chunks_count} фрагментов из ${res.converted_files} файлов.`);
     } catch (e2) {
-      setErr(e2.message);
+      notify("err", `Не удалось собрать индекс: ${e2.message}`);
     } finally {
       setBusy(false);
     }
@@ -125,10 +163,10 @@ export function TeacherView({ courses, onCoursesChanged }) {
     setMsg("");
     try {
       const res = await api.teacherGenerateQuiz(selectedId, 5);
-      setMsg(`Создано черновиков вопросов: ${res.generated}. Проверьте и одобрите их ниже.`);
       setQuestions(await api.quizQuestions(selectedId, null, true));
+      notify("ok", `Создано черновиков вопросов: ${res.generated}. Проверьте и одобрите их ниже.`);
     } catch (e2) {
-      setErr(e2.message);
+      notify("err", `Ошибка генерации вопросов: ${e2.message}`);
     } finally {
       setBusy(false);
     }
@@ -153,8 +191,9 @@ export function TeacherView({ courses, onCoursesChanged }) {
       setManualQ({ topic: "", source_ref: "", question: "", opt0: "", opt1: "", opt2: "", correct_index: 0, explanation: "" });
       setQuestions(await api.quizQuestions(selectedId, null, true));
       await onCoursesChanged();
+      notify("ok", "Вопрос успешно добавлен в банк самопроверки.");
     } catch (e2) {
-      setErr(e2.message);
+      notify("err", `Не удалось добавить вопрос: ${e2.message}`);
     } finally {
       setBusy(false);
     }
@@ -257,15 +296,39 @@ export function TeacherView({ courses, onCoursesChanged }) {
                       disabled={busy}
                       onClick={async () => {
                         if (!selectedId) return;
-                        await api.teacherDeleteCourse(selectedId);
-                        setSelectedId("");
-                        await onCoursesChanged();
+                        const title = selectedCourse?.title || selectedId;
+                        setBusy(true);
+                        try {
+                          await api.teacherDeleteCourse(selectedId);
+                          setSelectedId("");
+                          await onCoursesChanged();
+                          notify("ok", `Курс «${title}» удалён с сервера.`);
+                        } catch (e2) {
+                          notify("err", `Не удалось удалить курс: ${e2.message}`);
+                        } finally {
+                          setBusy(false);
+                        }
                       }}
                     >
                       Удалить курс
                     </button>
                   </div>
                 </div>
+
+                {selectedCourse && (
+                  <div style={{ marginBottom: 14 }}>
+                    {selectedCourse.has_index_bundle ? (
+                      <span className="quiz-result-badge ok" style={{ marginBottom: 0 }}>
+                        <IconCheck size={14} />
+                        Индекс готов ({selectedCourse.chunks_count} фрагм.)
+                      </span>
+                    ) : (
+                      <span className="course-status-warn">
+                        Файлы на сервере, индекс ещё не собран (нужна LM Studio)
+                      </span>
+                    )}
+                  </div>
+                )}
 
                 <div
                   className={`dropzone ${drag ? "drag" : ""}`}
@@ -310,9 +373,14 @@ export function TeacherView({ courses, onCoursesChanged }) {
                       type="button"
                       className="btn btn-sm btn-danger"
                       onClick={async () => {
-                        await api.teacherDeleteFile(selectedId, f.id);
-                        setFiles(await api.listCourseFiles(selectedId));
-                        await onCoursesChanged();
+                        try {
+                          await api.teacherDeleteFile(selectedId, f.id);
+                          setFiles(await api.listCourseFiles(selectedId));
+                          await onCoursesChanged();
+                          notify("ok", `Файл «${f.filename}» удалён.`);
+                        } catch (e2) {
+                          notify("err", `Не удалось удалить файл: ${e2.message}`);
+                        }
                       }}
                     >
                       <IconTrash size={14} />
@@ -510,6 +578,20 @@ export function TeacherView({ courses, onCoursesChanged }) {
           </>
         )}
       </div>
+
+      {toast && (
+        <div className={`toast ${toast.type}`} role="status">
+          <span style={{ flex: 1 }}>{toast.text}</span>
+          <button
+            type="button"
+            className="toast-close"
+            onClick={() => setToast(null)}
+            aria-label="Закрыть уведомление"
+          >
+            ×
+          </button>
+        </div>
+      )}
     </div>
   );
 }
