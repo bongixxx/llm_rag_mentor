@@ -1,13 +1,23 @@
 """Настройки проекта. Любую можно переопределить переменной окружения."""
 import os
+import sys
 from pathlib import Path
 
-ROOT = Path(__file__).parent
+IS_FROZEN = bool(getattr(sys, "frozen", False))
+ROOT = Path(sys.executable).resolve().parent if IS_FROZEN else Path(__file__).resolve().parent
+BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", ROOT))
+
 COURSE_DIR = Path(os.getenv("COURSE_DIR", ROOT / "course"))  # исходные .docx / .pdf курса
 KB_DIR = Path(os.getenv("KB_DIR", ROOT / "kb"))              # сюда кладём .md-документы базы знаний
 INDEX_DIR = Path(os.getenv("INDEX_DIR", ROOT / "index"))     # сюда пишется индекс (создаётся build_index.py)
 RESULTS_DIR = ROOT / "results"                               # отчёты прогона
-DATA_DIR = ROOT / "data"                                     # локальные данные пользователя (история диалогов)
+
+_default_data_dir = (
+    (Path(os.getenv("LOCALAPPDATA") or Path.home()) / "Argument")
+    if IS_FROZEN
+    else (ROOT / "data")
+)
+DATA_DIR = Path(os.getenv("MENTOR_DATA_DIR", _default_data_dir))  # локальные данные пользователя
 COURSES_DIR = Path(os.getenv("COURSES_DIR", DATA_DIR / "courses"))  # мультикурсовое хранилище <course_id>/{kb,index,files}
 HISTORY_DB = Path(os.getenv("HISTORY_DB", DATA_DIR / "history.sqlite3"))
 

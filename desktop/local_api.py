@@ -29,7 +29,7 @@ from .sync import (
     sync_course,
 )
 
-DEFAULT_FRONTEND_DIST = Path(__file__).parent / "frontend" / "dist"
+DEFAULT_FRONTEND_DIST = C.BUNDLE_DIR / "desktop" / "frontend" / "dist"
 
 
 # ------------------------------------------------------------ request models
@@ -194,6 +194,10 @@ def create_local_app(
         return tok
 
     # ------------------------------------------------------------ status/settings
+
+    @app.get("/local/health")
+    def local_health():
+        return {"status": "ok"}
 
     @app.get("/local/status")
     def local_status():

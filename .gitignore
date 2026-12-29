@@ -23,6 +23,12 @@ data/
 desktop/frontend/node_modules/
 desktop/frontend/dist/
 
+# Сборка исполняемого файла и установщика Windows
+/build/
+/dist/
+installer/output/
+installer/desktop_defaults.json
+
 # Кэш IDE и ОС
 .vscode/
 .idea/

@@ -294,6 +294,25 @@ class TestDesktopApp(unittest.TestCase):
                 self.assertEqual(r.status_code, 200)
                 self.assertIn("Аргумент", r.text)
 
+    def test_bundle_defaults_json_loaded(self):
+        import config as C
+        from desktop.config_store import DesktopConfigStore
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            (tdir / "desktop_defaults.json").write_text(
+                json.dumps({"server_url": "https://mentor.example.org/"}),
+                encoding="utf-8",
+            )
+            cfg_file = tdir / "desktop_config.json"
+            with mock.patch.object(C, "BUNDLE_DIR", tdir):
+                store = DesktopConfigStore(cfg_file)
+                self.assertEqual(store.public_settings()["server_url"], "https://mentor.example.org/")
+                # Сохранённое пользователем значение должно иметь приоритет над вшитым
+                store.update(server_url="https://custom.example.org/")
+                store2 = DesktopConfigStore(cfg_file)
+                self.assertEqual(store2.public_settings()["server_url"], "https://custom.example.org")
+
 
 if __name__ == "__main__":
     unittest.main()

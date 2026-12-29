@@ -13,13 +13,13 @@ DEFAULT_CONFIG_PATH = C.DATA_DIR / "desktop_config.json"
 
 class DesktopConfigStore:
     def __init__(self, path: Path | str | None = None):
-        self.path = Path(path) if path is not None else DEFAULT_CONFIG_PATH
+        self.path = Path(path) if path is not None else (C.DATA_DIR / "desktop_config.json")
         self._lock = threading.Lock()
         self.data = self._load()
         self.apply_to_rag_config()
 
     def _defaults(self) -> dict[str, Any]:
-        return {
+        base: dict[str, Any] = {
             "server_url": "http://localhost:8000",
             "lmstudio_url": C.LMSTUDIO_URL,
             "llm_model": C.LLM_MODEL,
@@ -28,6 +28,17 @@ class DesktopConfigStore:
             "user": None,
             "offline_mode": False,
         }
+        bundled = C.BUNDLE_DIR / "desktop_defaults.json"
+        if bundled.exists():
+            try:
+                loaded = json.loads(bundled.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    for k in ("server_url", "lmstudio_url", "llm_model", "embed_model"):
+                        if loaded.get(k):
+                            base[k] = str(loaded[k]).strip()
+            except (json.JSONDecodeError, OSError):
+                pass
+        return base
 
     def _load(self) -> dict[str, Any]:
         base = self._defaults()

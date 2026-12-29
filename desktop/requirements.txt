@@ -2,3 +2,4 @@ pywebview>=5.3
 fastapi>=0.115
 uvicorn>=0.32
 python-multipart>=0.0.12
+pyinstaller>=6.10
