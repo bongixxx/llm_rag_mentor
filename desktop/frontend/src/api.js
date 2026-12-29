@@ -14,11 +14,17 @@ async function req(method, path, body = undefined, isForm = false) {
   if (!res.ok) {
     let msg = `Ошибка ${res.status}`;
     try {
-      const data = await res.json();
-      if (data && data.detail) msg = String(data.detail);
+      const raw = await res.text();
+      if (raw) {
+        try {
+          const data = JSON.parse(raw);
+          msg = data && data.detail ? String(data.detail) : raw.slice(0, 300);
+        } catch {
+          msg = raw.slice(0, 300);
+        }
+      }
     } catch {
-      const text = await res.text();
-      if (text) msg = text.slice(0, 220);
+      // оставляем стандартное сообщение со статусом
     }
     throw new Error(msg);
   }

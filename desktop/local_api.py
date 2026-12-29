@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import sys
@@ -11,7 +12,7 @@ from typing import Any
 
 import requests
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import config as C
@@ -163,6 +164,16 @@ def create_local_app(
         hist.close()
 
     app = FastAPI(title="Аргумент — локальный API", version="0.3.0", lifespan=lifespan)
+    logger = logging.getLogger("argument")
+
+    @app.exception_handler(Exception)
+    async def _unhandled_exception_handler(request: Request, exc: Exception):
+        logger.exception("Необработанная ошибка в %s %s", request.method, request.url.path)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": f"Внутренняя ошибка ({type(exc).__name__}): {exc}"},
+        )
+
     app.state.cfg = cfg
     app.state.history = hist
     app.state.courses_dir = cdir

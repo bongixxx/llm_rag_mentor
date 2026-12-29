@@ -29,16 +29,24 @@ def _post(path: str, payload: dict, timeout: int = 900) -> dict:
     except requests.ConnectionError as e:
         raise RAGError(f"Не удаётся подключиться к LM Studio ({C.LMSTUDIO_URL}). "
                        "Откройте вкладку Developer и нажмите Start Server.") from e
+    except requests.RequestException as e:
+        raise RAGError(f"Ошибка запроса к LM Studio ({C.LMSTUDIO_URL}): {e}") from e
     if not r.ok:
         raise RAGError(f"LM Studio вернула {r.status_code}: {r.text[:300]}\n"
                        "Проверьте id модели (python list_models.py) и что модель загружена.")
-    return r.json()
+    try:
+        return r.json()
+    except ValueError as e:
+        raise RAGError(f"LM Studio вернула некорректный JSON: {r.text[:200]}") from e
 
 
 def embed(texts: list[str], batch: int = 16) -> np.ndarray:
     out: list[list[float]] = []
     for i in range(0, len(texts), batch):
-        data = _post("/embeddings", {"model": C.EMBED_MODEL, "input": texts[i:i + batch]})["data"]
+        resp = _post("/embeddings", {"model": C.EMBED_MODEL, "input": texts[i:i + batch]})
+        if not isinstance(resp, dict) or "data" not in resp:
+            raise RAGError(f"LM Studio не вернула поле 'data' для эмбеддингов (модель {C.EMBED_MODEL}).")
+        data = resp["data"]
         out += [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
     arr = np.array(out, dtype=np.float32)
     return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-9)
