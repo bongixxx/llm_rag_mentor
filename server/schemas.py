@@ -15,7 +15,10 @@ class RegisterRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64)
     password: str = Field(min_length=6, max_length=128)
     full_name: str = Field(default="", max_length=160)
+    role: Role = "student"
+    academic_group: str = Field(default="", max_length=32)
     invite_code: str | None = None
+    teacher_code: str | None = None
 
 
 class LoginRequest(BaseModel):
@@ -28,6 +31,7 @@ class AdminCreateUserRequest(BaseModel):
     password: str = Field(min_length=6, max_length=128)
     full_name: str = Field(default="", max_length=160)
     role: Role = "student"
+    academic_group: str = Field(default="", max_length=32)
 
 
 class UserOut(BaseModel):
@@ -37,8 +41,14 @@ class UserOut(BaseModel):
     username: str
     full_name: str
     role: Role
+    academic_group: str = ""
     is_active: bool
     created_at: datetime
+
+
+class GroupStatOut(BaseModel):
+    group: str
+    students_count: int
 
 
 class TokenResponse(BaseModel):
@@ -85,8 +95,39 @@ class CourseOut(BaseModel):
     files_count: int
     approved_quiz_count: int
     has_index_bundle: bool
+    index_stale: bool = False
     created_at: datetime
     updated_at: datetime
+
+
+class CourseGroupOut(BaseModel):
+    group: str
+    students_count: int
+
+
+class CourseMemberOut(UserOut):
+    direct: bool = False
+    via_groups: list[str] = Field(default_factory=list)
+
+
+class CourseMembersOut(BaseModel):
+    groups: list[CourseGroupOut]
+    students: list[CourseMemberOut]
+
+
+class CourseMembersAddRequest(BaseModel):
+    usernames: list[str] = Field(default_factory=list, max_length=500)
+    user_ids: list[int] = Field(default_factory=list, max_length=500)
+
+
+class CourseMembersAddResult(BaseModel):
+    added: int
+    not_found: list[str]
+    members: CourseMembersOut
+
+
+class CourseGroupAddRequest(BaseModel):
+    group: str = Field(min_length=1, max_length=32)
 
 
 class SyncManifestOut(BaseModel):

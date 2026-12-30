@@ -3,14 +3,17 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from .config import Settings, load_settings
 from .database import create_engine_for, init_db, make_session_factory
 from .deps import get_db
+from .errors import format_validation_errors
 from .routers import auth, courses, feedback, quiz
 
 
@@ -43,6 +46,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         allow_methods=["*"],
         allow_headers=["*"],
     )
+
+    @application.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": format_validation_errors(list(exc.errors()))},
+        )
 
     @application.get("/api/health", tags=["system"])
     def health(db: Session = Depends(get_db)):

@@ -23,6 +23,9 @@ class Settings:
     invite_code: str = field(
         default_factory=lambda: os.getenv("INVITE_CODE", "").strip()
     )
+    teacher_invite_code: str = field(
+        default_factory=lambda: os.getenv("TEACHER_INVITE_CODE", "").strip()
+    )
     default_teacher_user: str = field(
         default_factory=lambda: os.getenv("DEFAULT_TEACHER_USER", "teacher").strip()
     )

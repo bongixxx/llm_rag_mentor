@@ -150,7 +150,9 @@ export function Sidebar({
                 ? "Локальный режим"
                 : user?.role === "teacher"
                   ? "Преподаватель"
-                  : "Студент"}
+                  : user?.academic_group
+                    ? `Студент · ${user.academic_group}`
+                    : "Студент"}
             </div>
           </div>
           <button type="button" className="icon-btn" title="Настройки" onClick={onOpenSettings}>

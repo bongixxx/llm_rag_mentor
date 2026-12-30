@@ -55,6 +55,8 @@ export function ChatView({
   onOpenSource,
   onFeedback,
   onToggleBookmark,
+  isTeacher = false,
+  offlineMode = false,
 }) {
   const [draft, setDraft] = useState("");
   const [feedbackOpenFor, setFeedbackOpenFor] = useState(null);
@@ -112,20 +114,39 @@ export function ChatView({
 
             {error && <div className="error-banner" style={{ width: "100%" }}>{error}</div>}
 
+            {!isTeacher && !offlineMode && courses.length === 0 && (
+              <div className="info-banner" style={{ width: "100%" }}>
+                Вы пока не записаны ни на один курс. Обратитесь к преподавателю.
+              </div>
+            )}
+
             {courses.length > 0 && (
               <div className="course-chips-bar">
                 <span className="course-chip-label">Курсы для этого чата:</span>
                 {availableCourses.map((c) => {
                   const sel = selectedCourses.includes(c.id);
                   return (
-                    <button
-                      key={c.id}
-                      type="button"
-                      className={`chip ${sel ? "selected" : ""}`}
-                      onClick={() => onToggleCourse(c.id)}
-                    >
-                      {c.title}
-                    </button>
+                    <React.Fragment key={c.id}>
+                      <button
+                        type="button"
+                        className={`chip ${sel ? "selected" : ""}`}
+                        onClick={() => onToggleCourse(c.id)}
+                      >
+                        {c.title}
+                      </button>
+                      {c.update_available && (
+                        <button
+                          type="button"
+                          className="chip"
+                          onClick={() => onSyncCourse(c.id)}
+                          disabled={syncingCourseId === c.id}
+                          title="На сервере появилась новая версия индекса курса"
+                        >
+                          <IconSync size={13} />
+                          {syncingCourseId === c.id ? "Обновление..." : "Обновить"}
+                        </button>
+                      )}
+                    </React.Fragment>
                   );
                 })}
                 {unsyncedCourses.map((c) => (

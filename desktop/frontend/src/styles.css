@@ -1330,6 +1330,40 @@ button {
   opacity: 1;
 }
 
+.member-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--border);
+}
+
+.member-row:last-child {
+  border-bottom: none;
+}
+
+.group-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.group-chip-del {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 16px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.group-chip-del:hover {
+  opacity: 1;
+}
+
 @media (max-width: 1120px) {
   .starter-grid {
     grid-template-columns: 1fr;

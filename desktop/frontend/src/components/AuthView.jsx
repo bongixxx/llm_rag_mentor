@@ -2,19 +2,47 @@ import React, { useState } from "react";
 import { api } from "../api";
 import { BrandLogo } from "./Icons";
 
+const GROUP_RE = /^[А-ЯЁA-Z]{1,10}-\d{1,10}[А-ЯЁA-Z]?$/;
+
+function normalizeGroup(raw) {
+  return (raw || "")
+    .replace(/[–—‐]/g, "-")
+    .replace(/\s+/g, "")
+    .toUpperCase();
+}
+
 export function AuthView({ defaultServerUrl, onAuthenticated }) {
   const [mode, setMode] = useState("login");
+  const [role, setRole] = useState("student");
   const [serverUrl, setServerUrl] = useState(defaultServerUrl || "http://localhost:8000");
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [fullName, setFullName] = useState("");
+  const [academicGroup, setAcademicGroup] = useState("");
   const [inviteCode, setInviteCode] = useState("");
+  const [teacherCode, setTeacherCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
   async function handleSubmit(e) {
     e.preventDefault();
     setError("");
+    if (mode === "register") {
+      if (!fullName.trim()) {
+        setError("Укажите имя и фамилию.");
+        return;
+      }
+      if (role === "student") {
+        const norm = normalizeGroup(academicGroup);
+        if (!GROUP_RE.test(norm)) {
+          setError("Укажите академическую группу в формате РИ-340912.");
+          return;
+        }
+      } else if (!teacherCode.trim()) {
+        setError("Укажите код преподавателя.");
+        return;
+      }
+    }
     setBusy(true);
     try {
       const res =
@@ -23,8 +51,11 @@ export function AuthView({ defaultServerUrl, onAuthenticated }) {
           : await api.register({
               username,
               password,
-              full_name: fullName,
-              invite_code: inviteCode || null,
+              full_name: fullName.trim(),
+              role,
+              academic_group: role === "student" ? normalizeGroup(academicGroup) : "",
+              invite_code: role === "student" ? inviteCode || null : null,
+              teacher_code: role === "teacher" ? teacherCode || null : null,
               server_url: serverUrl,
             });
       onAuthenticated(res);
@@ -90,6 +121,28 @@ export function AuthView({ defaultServerUrl, onAuthenticated }) {
             />
           </div>
 
+          {mode === "register" && (
+            <div className="field">
+              <label>Роль</label>
+              <div className="tabs" style={{ marginBottom: 0 }}>
+                <button
+                  type="button"
+                  className={`tab-btn ${role === "student" ? "active" : ""}`}
+                  onClick={() => { setRole("student"); setError(""); }}
+                >
+                  Студент
+                </button>
+                <button
+                  type="button"
+                  className={`tab-btn ${role === "teacher" ? "active" : ""}`}
+                  onClick={() => { setRole("teacher"); setError(""); }}
+                >
+                  Преподаватель
+                </button>
+              </div>
+            </div>
+          )}
+
           <div className="field">
             <label>Логин</label>
             <input
@@ -108,7 +161,21 @@ export function AuthView({ defaultServerUrl, onAuthenticated }) {
                 className="input"
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
-                placeholder="Необязательно"
+                placeholder="Иванов Иван"
+                required
+              />
+            </div>
+          )}
+
+          {mode === "register" && role === "student" && (
+            <div className="field">
+              <label>Академическая группа</label>
+              <input
+                className="input"
+                value={academicGroup}
+                onChange={(e) => setAcademicGroup(e.target.value.toUpperCase())}
+                placeholder="РИ-340912"
+                required
               />
             </div>
           )}
@@ -125,7 +192,7 @@ export function AuthView({ defaultServerUrl, onAuthenticated }) {
             />
           </div>
 
-          {mode === "register" && (
+          {mode === "register" && role === "student" && (
             <div className="field">
               <label>Код приглашения</label>
               <input
@@ -133,6 +200,20 @@ export function AuthView({ defaultServerUrl, onAuthenticated }) {
                 value={inviteCode}
                 onChange={(e) => setInviteCode(e.target.value)}
                 placeholder="Если требуется преподавателем"
+              />
+            </div>
+          )}
+
+          {mode === "register" && role === "teacher" && (
+            <div className="field">
+              <label>Код преподавателя</label>
+              <input
+                className="input"
+                type="password"
+                value={teacherCode}
+                onChange={(e) => setTeacherCode(e.target.value)}
+                placeholder="Выдаётся администратором сервера (TEACHER_INVITE_CODE)"
+                required
               />
             </div>
           )}

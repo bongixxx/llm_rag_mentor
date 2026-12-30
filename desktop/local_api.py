@@ -12,6 +12,7 @@ from typing import Any
 
 import requests
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -21,6 +22,7 @@ from history import ChatHistory
 from mentor import Mentor
 
 from .config_store import DesktopConfigStore
+from .errors import format_validation_errors
 from .quiz_gen import generate_quiz_drafts
 from .sync import (
     SyncError,
@@ -52,7 +54,10 @@ class RegisterIn(BaseModel):
     username: str
     password: str
     full_name: str = ""
+    role: str = "student"
+    academic_group: str = ""
     invite_code: str | None = None
+    teacher_code: str | None = None
     server_url: str | None = None
 
 
@@ -133,6 +138,37 @@ def _load_index_safe(courses_dir: Path) -> rag.MultiIndex | None:
         return None
 
 
+def _read_local_index_hash(course_dir: Path) -> str:
+    meta_file = course_dir / "index" / "meta.json"
+    if not meta_file.exists():
+        return ""
+    try:
+        data = json.loads(meta_file.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return str(data.get("index_hash") or data.get("kb_hash") or "")
+    except (json.JSONDecodeError, OSError):
+        pass
+    return ""
+
+
+def _check_embed_model_compat(idx: rag.Index | rag.MultiIndex, course_ids: list[str] | None = None) -> None:
+    if isinstance(idx, rag.MultiIndex):
+        target_ids = course_ids if course_ids else list(idx.indexes.keys())
+        pairs = [(cid, idx.indexes[cid]) for cid in target_ids if cid in idx.indexes]
+    else:
+        pairs = [(getattr(idx, "course_id", "default"), idx)]
+    for cid, ix in pairs:
+        m = str((getattr(ix, "meta", None) or {}).get("embed_model") or "").strip()
+        if m and m != C.EMBED_MODEL:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Курс «{cid}» проиндексирован моделью {m}, а в настройках выбрана {C.EMBED_MODEL}. "
+                    f"Загрузите {m} в LM Studio и укажите её в Настройках."
+                ),
+            )
+
+
 def _read_local_course_meta(cdir: Path) -> dict[str, Any]:
     meta_file = cdir / "course.json"
     if meta_file.exists():
@@ -166,12 +202,19 @@ def create_local_app(
     app = FastAPI(title="Аргумент — локальный API", version="0.3.0", lifespan=lifespan)
     logger = logging.getLogger("argument")
 
+    @app.exception_handler(RequestValidationError)
+    async def _validation_exception_handler(_request: Request, exc: RequestValidationError):
+        return JSONResponse(
+            status_code=422,
+            content={"detail": format_validation_errors(list(exc.errors()))},
+        )
+
     @app.exception_handler(Exception)
     async def _unhandled_exception_handler(request: Request, exc: Exception):
         logger.exception("Необработанная ошибка в %s %s", request.method, request.url.path)
         return JSONResponse(
             status_code=500,
-            content={"detail": f"Внутренняя ошибка ({type(exc).__name__}): {exc}"},
+            content={"detail": f"Внутренняя ошибка приложения: {exc}. Подробности в журнале argument.log."},
         )
 
     app.state.cfg = cfg
@@ -270,7 +313,10 @@ def create_local_app(
                     "username": body.username,
                     "password": body.password,
                     "full_name": body.full_name,
+                    "role": body.role,
+                    "academic_group": body.academic_group,
                     "invite_code": body.invite_code,
+                    "teacher_code": body.teacher_code,
                 },
             )
         except SyncError as e:
@@ -317,6 +363,7 @@ def create_local_app(
                     "chunks_count": meta.get("chunks_count", 0),
                     "has_index_bundle": bool(meta.get("has_index_bundle", False)),
                     "has_local_index": has_local,
+                    "update_available": False,
                     "synced": has_local,
                     "remote": False,
                 }
@@ -331,6 +378,7 @@ def create_local_app(
                 "chunks_count": idx.meta.get("chunks", 0) if idx is not None else 0,
                 "has_index_bundle": False,
                 "has_local_index": True,
+                "update_available": False,
                 "synced": True,
                 "remote": False,
             }
@@ -343,10 +391,19 @@ def create_local_app(
                 for rc in remote_list:
                     cid = rc["id"]
                     local_has = (cdir / cid / "index" / "chunks.json").exists()
+                    local_hash = _read_local_index_hash(cdir / cid) if local_has else ""
+                    remote_hash = str(rc.get("index_hash") or "")
+                    update_available = bool(
+                        local_has
+                        and rc.get("has_index_bundle")
+                        and remote_hash
+                        and local_hash != remote_hash
+                    )
                     merged[cid] = {
                         **rc,
                         "has_local_index": local_has,
-                        "synced": local_has,
+                        "update_available": update_available,
+                        "synced": local_has and not update_available,
                         "remote": True,
                     }
             except SyncError:
@@ -446,6 +503,7 @@ def create_local_app(
                 status_code=400,
                 detail="Нет локальных индексов курсов. Синхронизируйте курс или выполните build_index.py.",
             )
+        _check_embed_model_compat(app.state.index, body.course_ids)
         mentor = Mentor(index=app.state.index, history=hist)
         try:
             out = mentor.ask(
@@ -590,6 +648,8 @@ def create_local_app(
         chats = hist.search_messages(q, limit=k) if scope in ("all", "chats") else []
         docs: list[dict[str, Any]] = []
         if scope in ("all", "docs") and app.state.index is not None:
+            if hybrid:
+                _check_embed_model_compat(app.state.index, cids)
             mentor = Mentor(index=app.state.index, history=hist)
             try:
                 docs = mentor.search(q, scope="docs", course_ids=cids, k=k, hybrid=hybrid)["docs"]
@@ -804,6 +864,88 @@ def create_local_app(
         try:
             return app.state.request_fn(
                 "GET", _server_url(), "/api/feedback/stats", token=tok
+            ).json()
+        except SyncError as e:
+            raise _handle_sync_error(e)
+
+    @app.get("/local/teacher/courses/{course_id}/members")
+    def teacher_course_members(course_id: str):
+        tok = _require_teacher()
+        try:
+            return app.state.request_fn(
+                "GET", _server_url(), f"/api/courses/{course_id}/members", token=tok
+            ).json()
+        except SyncError as e:
+            raise _handle_sync_error(e)
+
+    @app.post("/local/teacher/courses/{course_id}/members")
+    async def teacher_add_course_members(course_id: str, request: Request):
+        tok = _require_teacher()
+        payload = await request.json()
+        try:
+            return app.state.request_fn(
+                "POST", _server_url(), f"/api/courses/{course_id}/members",
+                token=tok, json=payload,
+            ).json()
+        except SyncError as e:
+            raise _handle_sync_error(e)
+
+    @app.delete("/local/teacher/courses/{course_id}/members/{user_id}")
+    def teacher_remove_course_member(course_id: str, user_id: int):
+        tok = _require_teacher()
+        try:
+            app.state.request_fn(
+                "DELETE", _server_url(), f"/api/courses/{course_id}/members/{user_id}", token=tok
+            )
+        except SyncError as e:
+            raise _handle_sync_error(e)
+        return {"ok": True}
+
+    @app.post("/local/teacher/courses/{course_id}/groups")
+    async def teacher_add_course_group(course_id: str, request: Request):
+        tok = _require_teacher()
+        payload = await request.json()
+        try:
+            return app.state.request_fn(
+                "POST", _server_url(), f"/api/courses/{course_id}/groups",
+                token=tok, json=payload,
+            ).json()
+        except SyncError as e:
+            raise _handle_sync_error(e)
+
+    @app.delete("/local/teacher/courses/{course_id}/groups/{group}")
+    def teacher_remove_course_group(course_id: str, group: str):
+        tok = _require_teacher()
+        encoded = requests.utils.quote(group, safe="")
+        try:
+            app.state.request_fn(
+                "DELETE", _server_url(), f"/api/courses/{course_id}/groups/{encoded}", token=tok
+            )
+        except SyncError as e:
+            raise _handle_sync_error(e)
+        return {"ok": True}
+
+    @app.get("/local/teacher/students")
+    def teacher_search_students(q: str = "", group: str = ""):
+        tok = _require_teacher()
+        params: dict[str, Any] = {"role": "student"}
+        if q.strip():
+            params["q"] = q.strip()
+        if group.strip():
+            params["group"] = group.strip()
+        try:
+            return app.state.request_fn(
+                "GET", _server_url(), "/api/auth/users", token=tok, params=params
+            ).json()
+        except SyncError as e:
+            raise _handle_sync_error(e)
+
+    @app.get("/local/teacher/groups")
+    def teacher_list_groups():
+        tok = _require_teacher()
+        try:
+            return app.state.request_fn(
+                "GET", _server_url(), "/api/auth/groups", token=tok
             ).json()
         except SyncError as e:
             raise _handle_sync_error(e)

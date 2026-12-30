@@ -32,12 +32,29 @@ def _post(path: str, payload: dict, timeout: int = 900) -> dict:
     except requests.RequestException as e:
         raise RAGError(f"Ошибка запроса к LM Studio ({C.LMSTUDIO_URL}): {e}") from e
     if not r.ok:
-        raise RAGError(f"LM Studio вернула {r.status_code}: {r.text[:300]}\n"
-                       "Проверьте id модели (python list_models.py) и что модель загружена.")
+        err_msg = ""
+        try:
+            body = r.json()
+            if isinstance(body, dict):
+                err_obj = body.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    err_msg = str(err_obj["message"])
+                elif isinstance(err_obj, str):
+                    err_msg = err_obj
+                elif body.get("detail"):
+                    err_msg = str(body["detail"])
+        except ValueError:
+            err_msg = r.text.strip()[:200]
+        if not err_msg:
+            err_msg = f"код {r.status_code}"
+        raise RAGError(
+            f"LM Studio вернула ошибку {r.status_code}: {err_msg}. "
+            "Проверьте, что модель загружена и её id указан в Настройках."
+        )
     try:
         return r.json()
     except ValueError as e:
-        raise RAGError(f"LM Studio вернула некорректный JSON: {r.text[:200]}") from e
+        raise RAGError("LM Studio вернула некорректный ответ вместо JSON.") from e
 
 
 def embed(texts: list[str], batch: int = 16) -> np.ndarray:

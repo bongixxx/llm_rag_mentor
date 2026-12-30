@@ -274,6 +274,8 @@ export default function App() {
               onOpenSource={handleOpenSource}
               onFeedback={handleFeedback}
               onToggleBookmark={handleToggleBookmark}
+              isTeacher={user?.role === "teacher"}
+              offlineMode={Boolean(status?.offline_mode)}
             />
           )}
 

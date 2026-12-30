@@ -23,6 +23,7 @@ class TestServerAPI(unittest.TestCase):
             jwt_secret="test-secret-key-for-unit-tests-12345",
             jwt_expire_hours=24,
             invite_code="COURSE2026",
+            teacher_invite_code="TEACH2026",
             default_teacher_user="teacher",
             default_teacher_password="strong-password-1",
             default_teacher_name="Иван Преподаватель",
@@ -44,15 +45,30 @@ class TestServerAPI(unittest.TestCase):
     def _headers(self, token: str) -> dict[str, str]:
         return {"Authorization": f"Bearer {token}"}
 
-    def _register_student(self, username: str = "student1", password: str = "studentpass") -> str:
+    def _register_student(
+        self,
+        username: str = "student1",
+        password: str = "studentpass",
+        full_name: str = "Анна Студент",
+        group: str = "РИ-340912",
+    ) -> str:
         r = self.client.post("/api/auth/register", json={
             "username": username,
             "password": password,
-            "full_name": "Анна Студент",
+            "full_name": full_name,
+            "academic_group": group,
             "invite_code": "COURSE2026",
         })
         self.assertEqual(r.status_code, 201, r.text)
         return r.json()["access_token"]
+
+    def _enroll_student(self, t_tok: str, course_id: str, username: str = "student1") -> None:
+        r = self.client.post(
+            f"/api/courses/{course_id}/members",
+            json={"usernames": [username]},
+            headers=self._headers(t_tok),
+        )
+        self.assertEqual(r.status_code, 200, r.text)
 
     def test_health_and_default_teacher_login(self):
         r = self.client.get("/api/health")
@@ -75,15 +91,17 @@ class TestServerAPI(unittest.TestCase):
         })
         self.assertEqual(r_bad.status_code, 403)
 
-        # Регистрация всегда создаёт student
-        st_token = self._register_student()
+        # Регистрация всегда создаёт student с нормализованной группой
+        st_token = self._register_student(group="ри - 340912")
         me = self.client.get("/api/auth/me", headers=self._headers(st_token))
         self.assertEqual(me.status_code, 200)
         self.assertEqual(me.json()["role"], "student")
+        self.assertEqual(me.json()["academic_group"], "РИ-340912")
 
         # Дубликат логина -> 409
         r_dup = self.client.post("/api/auth/register", json={
-            "username": "student1", "password": "password123", "invite_code": "COURSE2026",
+            "username": "student1", "password": "password123",
+            "full_name": "Дубль", "academic_group": "РИ-340912", "invite_code": "COURSE2026",
         })
         self.assertEqual(r_dup.status_code, 409)
 
@@ -111,6 +129,7 @@ class TestServerAPI(unittest.TestCase):
         self.assertEqual(rc.status_code, 201, rc.text)
         cid = rc.json()["id"]
         self.assertTrue(cid)
+        self._enroll_student(t_tok, cid, "student1")
 
         # Запрещённое расширение -> 400
         r_exe = self.client.post(
@@ -172,6 +191,7 @@ class TestServerAPI(unittest.TestCase):
 
         rc = self.client.post("/api/courses", json={"id": "ai-course", "title": "ИИ курс"}, headers=self._headers(t_tok))
         self.assertEqual(rc.status_code, 201)
+        self._enroll_student(t_tok, "ai-course", "student1")
 
         # Не-ZIP отклоняется
         r_bad = self.client.put(
@@ -192,7 +212,7 @@ class TestServerAPI(unittest.TestCase):
         )
         self.assertEqual(r_evil.status_code, 400)
 
-        # Валидный ZIP принимается
+        # Валидный ZIP принимается и снимает index_stale
         good_buf = io.BytesIO()
         with zipfile.ZipFile(good_buf, "w") as zf:
             zf.writestr("chunks.json", "[]")
@@ -206,7 +226,25 @@ class TestServerAPI(unittest.TestCase):
         )
         self.assertEqual(r_ok.status_code, 200, r_ok.text)
         self.assertTrue(r_ok.json()["has_index_bundle"])
+        self.assertFalse(r_ok.json()["index_stale"])
         self.assertEqual(r_ok.json()["chunks_count"], 42)
+
+        # Загрузка нового файла помечает индекс устаревшим, пересборка сбрасывает флаг
+        rf = self.client.post(
+            "/api/courses/ai-course/files",
+            files={"file": ("extra.docx", b"PK\x03\x04extra", "application/vnd.openxmlformats-officedocument.wordprocessingml.document")},
+            headers=self._headers(t_tok),
+        )
+        self.assertEqual(rf.status_code, 201, rf.text)
+        self.assertTrue(self.client.get("/api/courses/ai-course", headers=self._headers(t_tok)).json()["index_stale"])
+        r_ok2 = self.client.put(
+            "/api/courses/ai-course/index-bundle",
+            data={"index_hash": "abc123", "embed_model": "text-embedding-bge-m3", "chunks_count": "42"},
+            files={"file": ("bundle.zip", good_bytes, "application/zip")},
+            headers=self._headers(t_tok),
+        )
+        self.assertEqual(r_ok2.status_code, 200)
+        self.assertFalse(r_ok2.json()["index_stale"])
 
         # sync-manifest и скачивание пакета студентом
         rm = self.client.get("/api/courses/ai-course/sync-manifest", headers=self._headers(s_tok))
@@ -222,6 +260,7 @@ class TestServerAPI(unittest.TestCase):
         t_tok = self._login("teacher", "strong-password-1")
         s_tok = self._register_student()
         self.client.post("/api/courses", json={"id": "c1", "title": "Курс 1"}, headers=self._headers(t_tok))
+        self._enroll_student(t_tok, "c1", "student1")
 
         # Преподаватель загружает 2 вопроса: один одобрен, один черновик
         rb = self.client.post("/api/courses/c1/quiz/questions/bulk", json={
@@ -338,6 +377,174 @@ class TestServerAPI(unittest.TestCase):
         csv_text = csv_resp.content.decode("utf-8-sig")
         self.assertIn("Нет ответа, хотя должен быть", csv_text)
         self.assertIn("student1", csv_text)
+
+    def test_register_roles_groups_and_validation_messages(self):
+        # Студент без группы -> 422 со строковым detail
+        r_no_group = self.client.post("/api/auth/register", json={
+            "username": "s_nogroup", "password": "password123",
+            "full_name": "Пётр Петров", "invite_code": "COURSE2026",
+        })
+        self.assertEqual(r_no_group.status_code, 422)
+        self.assertIsInstance(r_no_group.json()["detail"], str)
+        self.assertIn("РИ-340912", r_no_group.json()["detail"])
+
+        # Студент без full_name -> 422
+        r_no_name = self.client.post("/api/auth/register", json={
+            "username": "s_noname", "password": "password123",
+            "academic_group": "РИ-340912", "invite_code": "COURSE2026",
+        })
+        self.assertEqual(r_no_name.status_code, 422)
+        self.assertIsInstance(r_no_name.json()["detail"], str)
+
+        # Нормализация длинного тире и регистра
+        tok_norm = self._register_student("s_norm", full_name="Мария Иванова", group="РИ–340912")
+        me_norm = self.client.get("/api/auth/me", headers=self._headers(tok_norm)).json()
+        self.assertEqual(me_norm["academic_group"], "РИ-340912")
+
+        # Недопустимая роль (Pydantic literal_error) -> 422 со строкой
+        r_admin = self.client.post("/api/auth/register", json={
+            "username": "s_admin", "password": "password123", "role": "admin",
+        })
+        self.assertEqual(r_admin.status_code, 422)
+        self.assertIsInstance(r_admin.json()["detail"], str)
+
+        # Регистрация преподавателя: неверный код -> 403, верный -> 201 (инвайт студента не нужен)
+        r_t_bad = self.client.post("/api/auth/register", json={
+            "username": "teacher2", "password": "password123",
+            "full_name": "Ольга Преподаватель", "role": "teacher", "teacher_code": "WRONG",
+        })
+        self.assertEqual(r_t_bad.status_code, 403)
+        r_t_ok = self.client.post("/api/auth/register", json={
+            "username": "teacher2", "password": "password123",
+            "full_name": "Ольга Преподаватель", "role": "teacher", "teacher_code": "TEACH2026",
+        })
+        self.assertEqual(r_t_ok.status_code, 201, r_t_ok.text)
+        self.assertEqual(r_t_ok.json()["user"]["role"], "teacher")
+        self.assertEqual(r_t_ok.json()["user"]["academic_group"], "")
+
+        # Если TEACHER_INVITE_CODE не задан -> 403
+        db2 = self.tmp_dir / "no_tcode.sqlite3"
+        app2 = create_app(Settings(
+            database_url=f"sqlite:///{db2.as_posix()}",
+            storage_dir=self.tmp_dir / "storage2",
+            jwt_secret="another-secret-key-for-tests-123456",
+            teacher_invite_code="",
+        ))
+        with TestClient(app2) as c2:
+            r_off = c2.post("/api/auth/register", json={
+                "username": "teacher_off", "password": "password123",
+                "full_name": "Нельзя", "role": "teacher", "teacher_code": "ANY",
+            })
+            self.assertEqual(r_off.status_code, 403)
+            self.assertIn("отключена", r_off.json()["detail"])
+
+    def test_course_enrollment_by_user_and_group(self):
+        t_tok = self._login("teacher", "strong-password-1")
+        s1_tok = self._register_student("student1", full_name="Анна Смирнова", group="РИ-340912")
+        s2_tok = self._register_student("student2", full_name="Борис Волков", group="РИ-340913")
+
+        self.client.post("/api/courses", json={"id": "sec-c", "title": "Секретный курс"}, headers=self._headers(t_tok))
+        self.client.post("/api/courses/sec-c/quiz/questions", json={
+            "question": "Вопрос?", "options": ["А", "Б"], "correct_index": 0, "is_approved": True,
+        }, headers=self._headers(t_tok))
+
+        # До записи студент не видит курс и получает 403
+        self.assertEqual(self.client.get("/api/courses", headers=self._headers(s1_tok)).json(), [])
+        for path in ("/api/courses/sec-c/sync-manifest", "/api/courses/sec-c/index-bundle",
+                     "/api/courses/sec-c/files", "/api/courses/sec-c/quiz/questions"):
+            self.assertEqual(self.client.get(path, headers=self._headers(s1_tok)).status_code, 403, path)
+
+        # Поиск по кириллическому ФИО (регистронезависимо) и список групп
+        found = self.client.get("/api/auth/users?role=student&q=анна", headers=self._headers(t_tok))
+        self.assertEqual(found.status_code, 200)
+        self.assertEqual([u["username"] for u in found.json()], ["student1"])
+        groups = self.client.get("/api/auth/groups", headers=self._headers(t_tok)).json()
+        self.assertEqual({g["group"]: g["students_count"] for g in groups}, {"РИ-340912": 1, "РИ-340913": 1})
+
+        # Личная запись + not_found
+        r_add = self.client.post(
+            "/api/courses/sec-c/members",
+            json={"usernames": ["student1", "nobody"]},
+            headers=self._headers(t_tok),
+        )
+        self.assertEqual(r_add.status_code, 200, r_add.text)
+        self.assertEqual(r_add.json()["added"], 1)
+        self.assertEqual(r_add.json()["not_found"], ["nobody"])
+        self.assertEqual([c["id"] for c in self.client.get("/api/courses", headers=self._headers(s1_tok)).json()], ["sec-c"])
+        self.assertEqual(self.client.get("/api/courses/sec-c/quiz/questions", headers=self._headers(s1_tok)).status_code, 200)
+
+        # Удаление личной записи снова закрывает доступ
+        s1_id = r_add.json()["members"]["students"][0]["id"]
+        self.assertEqual(
+            self.client.delete(f"/api/courses/sec-c/members/{s1_id}", headers=self._headers(t_tok)).status_code,
+            204,
+        )
+        self.assertEqual(self.client.get("/api/courses/sec-c/files", headers=self._headers(s1_tok)).status_code, 403)
+
+        # Запись группой (с нормализацией)
+        r_grp = self.client.post(
+            "/api/courses/sec-c/groups",
+            json={"group": "ри-340912"},
+            headers=self._headers(t_tok),
+        )
+        self.assertEqual(r_grp.status_code, 200, r_grp.text)
+        self.assertEqual(self.client.get("/api/courses/sec-c/files", headers=self._headers(s1_tok)).status_code, 200)
+        self.assertEqual(self.client.get("/api/courses/sec-c/files", headers=self._headers(s2_tok)).status_code, 403)
+
+        # Новый студент той же группы сразу получает доступ
+        s3_tok = self._register_student("student3", full_name="Вера Козлова", group="РИ-340912")
+        self.assertEqual(self.client.get("/api/courses/sec-c/files", headers=self._headers(s3_tok)).status_code, 200)
+
+        # Личная + групповая запись отражаются в GET /members
+        self._enroll_student(t_tok, "sec-c", "student1")
+        members = self.client.get("/api/courses/sec-c/members", headers=self._headers(t_tok)).json()
+        by_name = {s["username"]: s for s in members["students"]}
+        self.assertTrue(by_name["student1"]["direct"])
+        self.assertEqual(by_name["student1"]["via_groups"], ["РИ-340912"])
+        self.assertFalse(by_name["student3"]["direct"])
+        self.assertEqual(by_name["student3"]["via_groups"], ["РИ-340912"])
+
+    def test_legacy_db_migration(self):
+        import sqlite3
+
+        legacy_db = self.tmp_dir / "legacy.sqlite3"
+        conn = sqlite3.connect(legacy_db)
+        conn.executescript("""
+            CREATE TABLE users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username VARCHAR(64) NOT NULL UNIQUE,
+                full_name VARCHAR(160) NOT NULL DEFAULT '',
+                password_hash VARCHAR(256) NOT NULL,
+                role VARCHAR(16) NOT NULL DEFAULT 'student',
+                is_active BOOLEAN NOT NULL DEFAULT 1,
+                created_at DATETIME NOT NULL
+            );
+            CREATE TABLE courses (
+                id VARCHAR(64) PRIMARY KEY,
+                title VARCHAR(200) NOT NULL,
+                description TEXT NOT NULL DEFAULT '',
+                created_by INTEGER,
+                index_hash VARCHAR(128),
+                embed_model VARCHAR(128),
+                chunks_count INTEGER NOT NULL DEFAULT 0,
+                created_at DATETIME NOT NULL,
+                updated_at DATETIME NOT NULL
+            );
+        """)
+        conn.commit()
+        conn.close()
+
+        app_mig = create_app(Settings(
+            database_url=f"sqlite:///{legacy_db.as_posix()}",
+            storage_dir=self.tmp_dir / "legacy_storage",
+            jwt_secret="legacy-secret-key-for-tests-1234567",
+            default_teacher_user="teacher",
+            default_teacher_password="legacy-password-1",
+        ))
+        with TestClient(app_mig) as c:
+            r = c.post("/api/auth/login", json={"username": "teacher", "password": "legacy-password-1"})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["user"]["academic_group"], "")
 
 
 if __name__ == "__main__":

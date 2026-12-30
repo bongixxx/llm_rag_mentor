@@ -229,6 +229,22 @@ class TestDesktopApp(unittest.TestCase):
                     self.assertEqual(stats.json()["total"], 1)
                     self.assertTrue(stats.json()["kpi_met"])
 
+                    # После синхронизации update_available == False
+                    clist = d_client.get("/local/courses").json()
+                    citem = next(c for c in clist if c["id"] == "synced-ai")
+                    self.assertFalse(citem["update_available"])
+
+                    # После обновления бандла на сервере update_available == True
+                    srv_client.put(
+                        "/api/courses/synced-ai/index-bundle",
+                        data={"index_hash": "h100", "embed_model": "text-embedding-bge-m3", "chunks_count": "1"},
+                        files={"file": ("bundle.zip", zbuf.getvalue(), "application/zip")},
+                        headers={"Authorization": f"Bearer {tok}"},
+                    )
+                    clist2 = d_client.get("/local/courses").json()
+                    citem2 = next(c for c in clist2 if c["id"] == "synced-ai")
+                    self.assertTrue(citem2["update_available"])
+
     def test_quiz_generator_filters_ungrounded(self):
         chunks = [
             {
@@ -312,6 +328,60 @@ class TestDesktopApp(unittest.TestCase):
                 store.update(server_url="https://custom.example.org/")
                 store2 = DesktopConfigStore(cfg_file)
                 self.assertEqual(store2.public_settings()["server_url"], "https://custom.example.org")
+
+    def test_readable_errors_and_embed_model_mismatch(self):
+        import requests
+        from desktop.sync import _extract_detail
+
+        # _extract_detail для списка ошибок Pydantic и HTML-ответа туннеля
+        r_list = requests.Response()
+        r_list.status_code = 422
+        r_list._content = json.dumps({
+            "detail": [{"type": "missing", "loc": ["body", "academic_group"], "msg": "Field required"}]
+        }).encode("utf-8")
+        msg_list = _extract_detail(r_list)
+        self.assertIn("Академическая группа", msg_list)
+        self.assertNotIn("{", msg_list)
+        self.assertNotIn("'type'", msg_list)
+
+        r_html = requests.Response()
+        r_html.status_code = 502
+        r_html._content = b"<html><body>Bad Gateway</body></html>"
+        msg_html = _extract_detail(r_html)
+        self.assertIn("502", msg_html)
+        self.assertNotIn("<html", msg_html)
+
+        # rag._post достаёт error.message из JSON ответа LM Studio
+        fake_resp = requests.Response()
+        fake_resp.status_code = 400
+        fake_resp._content = json.dumps({"error": {"message": "Model not loaded"}}).encode("utf-8")
+        with mock.patch("rag.requests.post", return_value=fake_resp):
+            with self.assertRaises(rag.RAGError) as ctx:
+                rag._post("/embeddings", {"model": "m", "input": ["hi"]})
+        self.assertIn("Model not loaded", str(ctx.exception))
+        self.assertNotIn('{"error"', str(ctx.exception))
+
+        # Невалидный запрос на /local/auth/register -> 422 со строкой detail
+        # Несовпадение embed_model индекса -> 409
+        other_idx = self._make_index()
+        other_idx.indexes["ai"].meta["embed_model"] = "other-embed-model"
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            app = create_local_app(
+                config_path=tdir / "cfg.json",
+                history_path=tdir / "hist.sqlite3",
+                courses_dir=tdir / "courses",
+                index=other_idx,
+            )
+            with TestClient(app) as client:
+                r_bad = client.post("/local/auth/register", json={"username": "u1"})
+                self.assertEqual(r_bad.status_code, 422)
+                self.assertIsInstance(r_bad.json()["detail"], str)
+                self.assertNotIn("{", r_bad.json()["detail"])
+
+                r_mm = client.post("/local/chat/ask", json={"question": "Привет?", "course_ids": ["ai"]})
+                self.assertEqual(r_mm.status_code, 409)
+                self.assertIn("other-embed-model", r_mm.json()["detail"])
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from ..access import get_course_for_user, user_can_access_course
 from ..deps import get_current_user, get_db, require_teacher
 from ..models import Course, QuizAttempt, QuizQuestion, User, utcnow
 from ..schemas import (
@@ -34,9 +35,9 @@ def _ensure_course(db: Session, course_id: str) -> Course:
 def list_quiz_topics(
     course_id: str,
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    _ensure_course(db, course_id)
+    get_course_for_user(db, user, course_id)
     questions = db.scalars(
         select(QuizQuestion).where(
             QuizQuestion.course_id == course_id,
@@ -61,7 +62,7 @@ def list_quiz_questions(
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
 ):
-    _ensure_course(db, course_id)
+    get_course_for_user(db, user, course_id)
     stmt = select(QuizQuestion).where(QuizQuestion.course_id == course_id)
     if topic is not None:
         stmt = stmt.where(QuizQuestion.topic == topic)
@@ -201,6 +202,11 @@ def answer_quiz_question(
     q = db.get(QuizQuestion, question_id)
     if q is None or (not q.is_approved and user.role != "teacher"):
         raise HTTPException(status_code=404, detail="Вопрос не найден.")
+    if not user_can_access_course(db, user, q.course_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Вы не записаны на этот курс. Обратитесь к преподавателю.",
+        )
     if body.selected_index >= len(q.options):
         raise HTTPException(status_code=422, detail="selected_index выходит за границы вариантов ответа.")
     is_correct = body.selected_index == q.correct_index

@@ -15,6 +15,8 @@ import rag
 from convert_course import convert_single_file
 from parsers.common import make_doc_id
 
+from .errors import humanize_detail
+
 
 class SyncError(Exception):
     """Ошибка взаимодействия с удалённым сервером."""
@@ -27,11 +29,13 @@ class SyncError(Exception):
 def _extract_detail(resp: requests.Response) -> str:
     try:
         data = resp.json()
-        if isinstance(data, dict) and data.get("detail"):
-            return str(data["detail"])
+        if isinstance(data, dict) and data.get("detail") is not None:
+            return humanize_detail(data["detail"])
     except ValueError:
         pass
-    return resp.text[:300] or f"HTTP {resp.status_code}"
+    if resp.status_code in (502, 503, 504):
+        return f"Сервер или туннель недоступен (HTTP {resp.status_code})."
+    return f"Сервер вернул неожиданный ответ (HTTP {resp.status_code})."
 
 
 def remote_request(method: str, server_url: str, path: str,

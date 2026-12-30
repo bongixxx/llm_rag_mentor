@@ -12,6 +12,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
 )
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -33,6 +34,7 @@ class User(Base):
     full_name: Mapped[str] = mapped_column(String(160), nullable=False, default="")
     password_hash: Mapped[str] = mapped_column(String(256), nullable=False)
     role: Mapped[str] = mapped_column(String(16), nullable=False, default="student")
+    academic_group: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
 
@@ -47,6 +49,7 @@ class Course(Base):
     index_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     embed_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
     chunks_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    index_stale: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False
@@ -58,6 +61,52 @@ class Course(Base):
     quiz_questions: Mapped[list["QuizQuestion"]] = relationship(
         back_populates="course", cascade="all, delete-orphan", passive_deletes=True
     )
+    members: Mapped[list["CourseMember"]] = relationship(
+        back_populates="course", cascade="all, delete-orphan", passive_deletes=True
+    )
+    groups: Mapped[list["CourseGroup"]] = relationship(
+        back_populates="course", cascade="all, delete-orphan", passive_deletes=True
+    )
+
+
+class CourseMember(Base):
+    __tablename__ = "course_members"
+    __table_args__ = (
+        UniqueConstraint("course_id", "user_id", name="uq_course_members"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    course_id: Mapped[str] = mapped_column(
+        ForeignKey("courses.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    added_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    course: Mapped["Course"] = relationship(back_populates="members")
+
+
+class CourseGroup(Base):
+    __tablename__ = "course_groups"
+    __table_args__ = (
+        UniqueConstraint("course_id", "group_name", name="uq_course_groups"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    course_id: Mapped[str] = mapped_column(
+        ForeignKey("courses.id", ondelete="CASCADE"), index=True, nullable=False
+    )
+    group_name: Mapped[str] = mapped_column(String(32), index=True, nullable=False)
+    added_by: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+    course: Mapped["Course"] = relationship(back_populates="groups")
 
 
 class CourseFile(Base):

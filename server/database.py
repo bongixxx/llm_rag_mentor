@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from sqlalchemy import Engine, create_engine, event, select
+from sqlalchemy import Engine, create_engine, event, inspect, select, text
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .auth import hash_password
@@ -47,6 +47,14 @@ def init_db(engine: Engine, settings: Settings) -> None:
     from . import models  # noqa: F401 — регистрация всех ORM-моделей в Base.metadata
 
     Base.metadata.create_all(bind=engine)
+    insp = inspect(engine)
+    user_cols = {c["name"] for c in insp.get_columns("users")}
+    course_cols = {c["name"] for c in insp.get_columns("courses")}
+    with engine.begin() as conn:
+        if "academic_group" not in user_cols:
+            conn.execute(text("ALTER TABLE users ADD COLUMN academic_group VARCHAR(32) NOT NULL DEFAULT ''"))
+        if "index_stale" not in course_cols:
+            conn.execute(text("ALTER TABLE courses ADD COLUMN index_stale BOOLEAN NOT NULL DEFAULT FALSE"))
     SessionLocal = make_session_factory(engine)
     with SessionLocal() as db:
         has_teacher = db.scalar(
