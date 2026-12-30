@@ -1,5 +1,47 @@
 const BASE = "/local";
 
+const FIELD_LABELS = {
+  username: "Логин",
+  password: "Пароль",
+  full_name: "Имя и фамилия",
+  academic_group: "Академическая группа",
+  invite_code: "Код приглашения",
+  teacher_code: "Код преподавателя",
+  role: "Роль",
+  title: "Название",
+  description: "Описание",
+  question: "Вопрос",
+  options: "Варианты ответа",
+  correct_index: "Верный вариант",
+  group: "Группа",
+  rating: "Оценка",
+};
+
+function fieldName(loc) {
+  if (!Array.isArray(loc) || !loc.length) return "Поле";
+  const last = String(loc[loc.length - 1]);
+  return FIELD_LABELS[last] || last;
+}
+
+function humanizeDetail(detail, status) {
+  if (typeof detail === "string") return detail.trim() || `Ошибка ${status}`;
+  if (Array.isArray(detail)) {
+    const parts = detail.map((e) => {
+      if (typeof e === "string") return e;
+      if (e && typeof e === "object") {
+        const msg = String(e.msg || "некорректное значение").replace(/^Value error,\s*/i, "");
+        return `${fieldName(e.loc)}: ${msg}`;
+      }
+      return "некорректное значение";
+    });
+    return parts.length ? `Некорректные данные: ${parts.join("; ")}.` : `Ошибка ${status}`;
+  }
+  if (detail && typeof detail === "object") {
+    return String(detail.message || detail.msg || `Ошибка ${status}`);
+  }
+  return `Ошибка ${status}`;
+}
+
 async function req(method, path, body = undefined, isForm = false) {
   const opts = { method, headers: {} };
   if (body !== undefined) {
@@ -10,15 +52,31 @@ async function req(method, path, body = undefined, isForm = false) {
       opts.body = JSON.stringify(body);
     }
   }
-  const res = await fetch(`${BASE}${path}`, opts);
+  let res;
+  try {
+    res = await fetch(`${BASE}${path}`, opts);
+  } catch {
+    throw new Error("Локальный сервис приложения недоступен. Перезапустите «Аргумент».");
+  }
   if (!res.ok) {
-    let msg = `Ошибка ${res.status}`;
+    let msg = `Ошибка ${res.status}: сервис вернул неожиданный ответ.`;
     try {
-      const data = await res.json();
-      if (data && data.detail) msg = String(data.detail);
+      const raw = await res.text();
+      if (raw) {
+        try {
+          const data = JSON.parse(raw);
+          if (data && data.detail !== undefined && data.detail !== null) {
+            msg = humanizeDetail(data.detail, res.status);
+          }
+        } catch {
+          const trimmed = raw.trim();
+          if (trimmed && !trimmed.startsWith("<") && !trimmed.startsWith("{")) {
+            msg = trimmed.slice(0, 300);
+          }
+        }
+      }
     } catch {
-      const text = await res.text();
-      if (text) msg = text.slice(0, 220);
+      // оставляем стандартное сообщение со статусом
     }
     throw new Error(msg);
   }
@@ -94,6 +152,19 @@ export const api = {
   teacherCreateQuestion: (cid, payload) => req("POST", `/teacher/courses/${encodeURIComponent(cid)}/quiz/questions`, payload),
   teacherPatchQuestion: (qid, payload) => req("PATCH", `/teacher/quiz/questions/${qid}`, payload),
   teacherDeleteQuestion: (qid) => req("DELETE", `/teacher/quiz/questions/${qid}`),
+  teacherCourseMembers: (cid) => req("GET", `/teacher/courses/${encodeURIComponent(cid)}/members`),
+  teacherAddMembers: (cid, payload) => req("POST", `/teacher/courses/${encodeURIComponent(cid)}/members`, payload),
+  teacherRemoveMember: (cid, userId) => req("DELETE", `/teacher/courses/${encodeURIComponent(cid)}/members/${userId}`),
+  teacherAddGroup: (cid, group) => req("POST", `/teacher/courses/${encodeURIComponent(cid)}/groups`, { group }),
+  teacherRemoveGroup: (cid, group) => req("DELETE", `/teacher/courses/${encodeURIComponent(cid)}/groups/${encodeURIComponent(group)}`),
+  teacherSearchStudents: (q = "", group = "") => {
+    const p = new URLSearchParams();
+    if (q.trim()) p.set("q", q.trim());
+    if (group.trim()) p.set("group", group.trim());
+    const qs = p.toString();
+    return req("GET", qs ? `/teacher/students?${qs}` : "/teacher/students");
+  },
+  teacherGroups: () => req("GET", "/teacher/groups"),
   teacherFeedback: (rating = null, courseId = "") => {
     const p = new URLSearchParams();
     if (rating === 1 || rating === -1) p.set("rating", String(rating));

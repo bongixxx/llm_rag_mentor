@@ -29,16 +29,41 @@ def _post(path: str, payload: dict, timeout: int = 900) -> dict:
     except requests.ConnectionError as e:
         raise RAGError(f"Не удаётся подключиться к LM Studio ({C.LMSTUDIO_URL}). "
                        "Откройте вкладку Developer и нажмите Start Server.") from e
+    except requests.RequestException as e:
+        raise RAGError(f"Ошибка запроса к LM Studio ({C.LMSTUDIO_URL}): {e}") from e
     if not r.ok:
-        raise RAGError(f"LM Studio вернула {r.status_code}: {r.text[:300]}\n"
-                       "Проверьте id модели (python list_models.py) и что модель загружена.")
-    return r.json()
+        err_msg = ""
+        try:
+            body = r.json()
+            if isinstance(body, dict):
+                err_obj = body.get("error")
+                if isinstance(err_obj, dict) and err_obj.get("message"):
+                    err_msg = str(err_obj["message"])
+                elif isinstance(err_obj, str):
+                    err_msg = err_obj
+                elif body.get("detail"):
+                    err_msg = str(body["detail"])
+        except ValueError:
+            err_msg = r.text.strip()[:200]
+        if not err_msg:
+            err_msg = f"код {r.status_code}"
+        raise RAGError(
+            f"LM Studio вернула ошибку {r.status_code}: {err_msg}. "
+            "Проверьте, что модель загружена и её id указан в Настройках."
+        )
+    try:
+        return r.json()
+    except ValueError as e:
+        raise RAGError("LM Studio вернула некорректный ответ вместо JSON.") from e
 
 
 def embed(texts: list[str], batch: int = 16) -> np.ndarray:
     out: list[list[float]] = []
     for i in range(0, len(texts), batch):
-        data = _post("/embeddings", {"model": C.EMBED_MODEL, "input": texts[i:i + batch]})["data"]
+        resp = _post("/embeddings", {"model": C.EMBED_MODEL, "input": texts[i:i + batch]})
+        if not isinstance(resp, dict) or "data" not in resp:
+            raise RAGError(f"LM Studio не вернула поле 'data' для эмбеддингов (модель {C.EMBED_MODEL}).")
+        data = resp["data"]
         out += [d["embedding"] for d in sorted(data, key=lambda d: d["index"])]
     arr = np.array(out, dtype=np.float32)
     return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-9)

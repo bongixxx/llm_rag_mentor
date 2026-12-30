@@ -13,12 +13,20 @@ from fastapi.responses import FileResponse
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
+from ..access import accessible_course_ids, get_course_for_user
 from ..config import Settings
 from ..deps import get_current_user, get_db, get_settings, require_teacher
-from ..models import Course, CourseFile, QuizQuestion, User, utcnow
+from ..groups import GROUP_ERROR_MESSAGE, is_valid_group, normalize_group
+from ..models import Course, CourseFile, CourseGroup, CourseMember, QuizQuestion, User, utcnow
 from ..schemas import (
     CourseCreateRequest,
     CourseFileOut,
+    CourseGroupAddRequest,
+    CourseGroupOut,
+    CourseMemberOut,
+    CourseMembersAddRequest,
+    CourseMembersAddResult,
+    CourseMembersOut,
     CourseOut,
     CourseUpdateRequest,
     SyncManifestOut,
@@ -106,6 +114,7 @@ def _course_to_out(db: Session, settings: Settings, course: Course) -> CourseOut
         files_count=files_count,
         approved_quiz_count=approved_quiz_count,
         has_index_bundle=_bundle_path(settings, course.id).exists(),
+        index_stale=bool(course.index_stale),
         created_at=course.created_at,
         updated_at=course.updated_at,
     )
@@ -122,9 +131,15 @@ def _get_course_or_404(db: Session, course_id: str) -> Course:
 def list_courses(
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    courses = db.scalars(select(Course).order_by(Course.created_at.desc())).all()
+    allowed = accessible_course_ids(db, user)
+    stmt = select(Course).order_by(Course.created_at.desc())
+    if allowed is not None:
+        if not allowed:
+            return []
+        stmt = stmt.where(Course.id.in_(allowed))
+    courses = db.scalars(stmt).all()
     return [_course_to_out(db, settings, c) for c in courses]
 
 
@@ -169,9 +184,9 @@ def get_course(
     course_id: str,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    course = _get_course_or_404(db, course_id)
+    course = get_course_for_user(db, user, course_id)
     return _course_to_out(db, settings, course)
 
 
@@ -213,9 +228,9 @@ def delete_course(
 def list_files(
     course_id: str,
     db: Session = Depends(get_db),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    _get_course_or_404(db, course_id)
+    get_course_for_user(db, user, course_id)
     files = db.scalars(
         select(CourseFile)
         .where(CourseFile.course_id == course_id)
@@ -272,6 +287,7 @@ async def upload_file(
         storage_path=rel_storage,
         uploaded_by=teacher.id,
     )
+    course.index_stale = _bundle_path(settings, course_id).exists()
     course.updated_at = utcnow()
     db.add(record)
     db.commit()
@@ -285,8 +301,9 @@ def download_file(
     file_id: int,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
+    get_course_for_user(db, user, course_id)
     record = db.scalar(
         select(CourseFile).where(CourseFile.id == file_id, CourseFile.course_id == course_id)
     )
@@ -318,6 +335,7 @@ def delete_file(
     if storage_root in disk_path.parents and disk_path.exists():
         disk_path.unlink(missing_ok=True)
     db.delete(record)
+    course.index_stale = _bundle_path(settings, course_id).exists()
     course.updated_at = utcnow()
     db.commit()
 
@@ -365,6 +383,7 @@ async def upload_index_bundle(
     course.index_hash = index_hash.strip() or hashlib.sha256(data).hexdigest()[:16]
     course.embed_model = embed_model.strip() or None
     course.chunks_count = max(0, int(chunks_count))
+    course.index_stale = False
     course.updated_at = utcnow()
     db.commit()
     db.refresh(course)
@@ -376,9 +395,9 @@ def download_index_bundle(
     course_id: str,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    _get_course_or_404(db, course_id)
+    get_course_for_user(db, user, course_id)
     bpath = _bundle_path(settings, course_id)
     if not bpath.exists():
         raise HTTPException(status_code=404, detail="Пакет индекса ещё не загружен для этого курса.")
@@ -390,9 +409,9 @@ def sync_manifest(
     course_id: str,
     db: Session = Depends(get_db),
     settings: Settings = Depends(get_settings),
-    _user: User = Depends(get_current_user),
+    user: User = Depends(get_current_user),
 ):
-    course = _get_course_or_404(db, course_id)
+    course = get_course_for_user(db, user, course_id)
     course_out = _course_to_out(db, settings, course)
     files = db.scalars(
         select(CourseFile)
@@ -408,3 +427,196 @@ def sync_manifest(
         chunks_count=course_out.chunks_count,
         approved_quiz_count=course_out.approved_quiz_count,
     )
+
+
+def _build_course_members_out(db: Session, course_id: str) -> CourseMembersOut:
+    course_groups = db.scalars(
+        select(CourseGroup)
+        .where(CourseGroup.course_id == course_id)
+        .order_by(CourseGroup.group_name.asc())
+    ).all()
+    group_names = [cg.group_name for cg in course_groups]
+
+    group_counts: dict[str, int] = {}
+    group_students: list[User] = []
+    if group_names:
+        rows = db.execute(
+            select(User.academic_group, func.count(User.id))
+            .where(User.role == "student", User.academic_group.in_(group_names))
+            .group_by(User.academic_group)
+        ).all()
+        group_counts = {g: int(cnt) for g, cnt in rows}
+        group_students = list(
+            db.scalars(
+                select(User).where(User.role == "student", User.academic_group.in_(group_names))
+            ).all()
+        )
+
+    direct_members = db.scalars(
+        select(CourseMember).where(CourseMember.course_id == course_id)
+    ).all()
+    direct_user_ids = {m.user_id for m in direct_members}
+    direct_users = (
+        list(db.scalars(select(User).where(User.id.in_(direct_user_ids))).all())
+        if direct_user_ids
+        else []
+    )
+
+    by_id: dict[int, User] = {}
+    for u in direct_users:
+        by_id[u.id] = u
+    for u in group_students:
+        by_id[u.id] = u
+
+    group_set = set(group_names)
+    students_out: list[CourseMemberOut] = []
+    for u in by_id.values():
+        via = [u.academic_group] if u.role == "student" and u.academic_group in group_set else []
+        students_out.append(
+            CourseMemberOut(
+                id=u.id,
+                username=u.username,
+                full_name=u.full_name,
+                role=u.role,
+                academic_group=u.academic_group,
+                is_active=u.is_active,
+                created_at=u.created_at,
+                direct=u.id in direct_user_ids,
+                via_groups=via,
+            )
+        )
+    students_out.sort(
+        key=lambda s: (s.academic_group.casefold(), s.full_name.casefold(), s.username.casefold())
+    )
+    groups_out = [
+        CourseGroupOut(group=g, students_count=group_counts.get(g, 0))
+        for g in group_names
+    ]
+    return CourseMembersOut(groups=groups_out, students=students_out)
+
+
+@router.get("/{course_id}/members", response_model=CourseMembersOut)
+def get_course_members(
+    course_id: str,
+    db: Session = Depends(get_db),
+    _teacher: User = Depends(require_teacher),
+):
+    _get_course_or_404(db, course_id)
+    return _build_course_members_out(db, course_id)
+
+
+@router.post("/{course_id}/members", response_model=CourseMembersAddResult)
+def add_course_members(
+    course_id: str,
+    body: CourseMembersAddRequest,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    _get_course_or_404(db, course_id)
+    existing_ids = set(
+        db.scalars(
+            select(CourseMember.user_id).where(CourseMember.course_id == course_id)
+        ).all()
+    )
+    not_found: list[str] = []
+    to_add: dict[int, User] = {}
+
+    for uid in body.user_ids:
+        u = db.get(User, uid)
+        if u is None or u.role != "student":
+            not_found.append(str(uid))
+            continue
+        to_add[u.id] = u
+
+    for raw_name in body.usernames:
+        uname = (raw_name or "").strip()
+        if not uname:
+            continue
+        u = db.scalar(select(User).where(User.username == uname))
+        if u is None or u.role != "student":
+            if uname not in not_found:
+                not_found.append(uname)
+            continue
+        to_add[u.id] = u
+
+    added = 0
+    for uid in to_add:
+        if uid in existing_ids:
+            continue
+        db.add(CourseMember(course_id=course_id, user_id=uid, added_by=teacher.id))
+        added += 1
+    if added:
+        db.commit()
+
+    return CourseMembersAddResult(
+        added=added,
+        not_found=not_found,
+        members=_build_course_members_out(db, course_id),
+    )
+
+
+@router.delete("/{course_id}/members/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_course_member(
+    course_id: str,
+    user_id: int,
+    db: Session = Depends(get_db),
+    _teacher: User = Depends(require_teacher),
+):
+    _get_course_or_404(db, course_id)
+    record = db.scalar(
+        select(CourseMember).where(
+            CourseMember.course_id == course_id,
+            CourseMember.user_id == user_id,
+        )
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Студент не записан на курс напрямую.")
+    db.delete(record)
+    db.commit()
+
+
+@router.post("/{course_id}/groups", response_model=CourseMembersOut)
+def add_course_group(
+    course_id: str,
+    body: CourseGroupAddRequest,
+    db: Session = Depends(get_db),
+    teacher: User = Depends(require_teacher),
+):
+    _get_course_or_404(db, course_id)
+    group_name = normalize_group(body.group)
+    if not is_valid_group(group_name):
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=GROUP_ERROR_MESSAGE,
+        )
+    existing = db.scalar(
+        select(CourseGroup).where(
+            CourseGroup.course_id == course_id,
+            CourseGroup.group_name == group_name,
+        )
+    )
+    if existing is None:
+        db.add(CourseGroup(course_id=course_id, group_name=group_name, added_by=teacher.id))
+        db.commit()
+    return _build_course_members_out(db, course_id)
+
+
+@router.delete("/{course_id}/groups/{group}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_course_group(
+    course_id: str,
+    group: str,
+    db: Session = Depends(get_db),
+    _teacher: User = Depends(require_teacher),
+):
+    _get_course_or_404(db, course_id)
+    group_name = normalize_group(group)
+    record = db.scalar(
+        select(CourseGroup).where(
+            CourseGroup.course_id == course_id,
+            CourseGroup.group_name == group_name,
+        )
+    )
+    if record is None:
+        raise HTTPException(status_code=404, detail="Группа не добавлена на этот курс.")
+    db.delete(record)
+    db.commit()

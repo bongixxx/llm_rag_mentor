@@ -33,6 +33,14 @@ export function TeacherView({ courses, onCoursesChanged }) {
   const toastTimerRef = useRef(null);
   const fileInputRef = useRef(null);
 
+  const [members, setMembers] = useState({ groups: [], students: [] });
+  const [allGroups, setAllGroups] = useState([]);
+  const [groupInput, setGroupInput] = useState("");
+  const [studentQuery, setStudentQuery] = useState("");
+  const [searchResults, setSearchResults] = useState([]);
+  const [hasSearched, setHasSearched] = useState(false);
+  const [bulkUsernames, setBulkUsernames] = useState("");
+
   const remoteCourses = courses.filter((c) => c.remote);
   const selectedCourse = remoteCourses.find((c) => c.id === selectedId) || null;
 
@@ -68,12 +76,20 @@ export function TeacherView({ courses, onCoursesChanged }) {
     if (!selectedId) {
       setFiles([]);
       setQuestions([]);
+      setMembers({ groups: [], students: [] });
       return;
     }
     if (tab === "courses") {
       api.listCourseFiles(selectedId).then(setFiles).catch((e) => setErr(e.message));
     } else if (tab === "quiz") {
       api.quizQuestions(selectedId, null, true).then(setQuestions).catch((e) => setErr(e.message));
+    } else if (tab === "students") {
+      Promise.all([api.teacherCourseMembers(selectedId), api.teacherGroups()])
+        .then(([m, g]) => {
+          setMembers(m || { groups: [], students: [] });
+          setAllGroups(g || []);
+        })
+        .catch((e) => setErr(e.message));
     }
   }, [selectedId, tab]);
 
@@ -199,6 +215,115 @@ export function TeacherView({ courses, onCoursesChanged }) {
     }
   }
 
+  async function handleAddGroup(e) {
+    e.preventDefault();
+    const raw = groupInput.trim();
+    if (!selectedId || !raw) return;
+    setBusy(true);
+    try {
+      const updated = await api.teacherAddGroup(selectedId, raw);
+      setMembers(updated);
+      setGroupInput("");
+      const norm = raw.replace(/[–—‐]/g, "-").replace(/\s+/g, "").toUpperCase();
+      const info = (updated.groups || []).find((g) => g.group === norm);
+      const count = info ? info.students_count : 0;
+      notify(
+        "ok",
+        `Группа ${info ? info.group : norm} добавлена: ${count} студентов получили доступ (новые студенты этой группы получат доступ автоматически).`
+      );
+    } catch (e2) {
+      notify("err", `Не удалось добавить группу: ${e2.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemoveGroup(groupName) {
+    if (!selectedId) return;
+    setBusy(true);
+    try {
+      await api.teacherRemoveGroup(selectedId, groupName);
+      setMembers(await api.teacherCourseMembers(selectedId));
+      notify("ok", `Группа ${groupName} удалена из курса.`);
+    } catch (e2) {
+      notify("err", `Не удалось удалить группу: ${e2.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleSearchStudents(e) {
+    if (e) e.preventDefault();
+    setBusy(true);
+    try {
+      const found = await api.teacherSearchStudents(studentQuery);
+      setSearchResults(found || []);
+      setHasSearched(true);
+    } catch (e2) {
+      notify("err", `Ошибка поиска студентов: ${e2.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddSingleStudent(student) {
+    if (!selectedId) return;
+    setBusy(true);
+    try {
+      const res = await api.teacherAddMembers(selectedId, { user_ids: [student.id] });
+      setMembers(res.members);
+      notify("ok", `Студент ${student.full_name || student.username} добавлен в курс.`);
+    } catch (e2) {
+      notify("err", `Не удалось добавить студента: ${e2.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleAddBulkUsernames(e) {
+    e.preventDefault();
+    const usernames = bulkUsernames
+      .split(/[\s,;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!selectedId || !usernames.length) return;
+    setBusy(true);
+    try {
+      const res = await api.teacherAddMembers(selectedId, { usernames });
+      setMembers(res.members);
+      if (res.not_found?.length) {
+        notify(
+          "err",
+          `Добавлено: ${res.added}. Не найдены или не являются студентами: ${res.not_found.join(", ")}.`
+        );
+      } else {
+        setBulkUsernames("");
+        notify("ok", `Добавлено студентов: ${res.added}.`);
+      }
+    } catch (e2) {
+      notify("err", `Не удалось добавить студентов по логинам: ${e2.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRemoveMember(student) {
+    if (!selectedId) return;
+    setBusy(true);
+    try {
+      await api.teacherRemoveMember(selectedId, student.id);
+      setMembers(await api.teacherCourseMembers(selectedId));
+      notify("ok", `Студент ${student.full_name || student.username} убран из курса.`);
+    } catch (e2) {
+      notify("err", `Не удалось убрать студента: ${e2.message}`);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const memberIds = new Set((members.students || []).filter((s) => s.direct).map((s) => s.id));
+  const anyAccessIds = new Set((members.students || []).map((s) => s.id));
+
   const filteredQuestions = questions.filter((q) => {
     if (qFilter === "draft") return !q.is_approved;
     if (qFilter === "approved") return q.is_approved;
@@ -220,6 +345,13 @@ export function TeacherView({ courses, onCoursesChanged }) {
             onClick={() => { setTab("courses"); setMsg(""); setErr(""); }}
           >
             Курсы и материалы
+          </button>
+          <button
+            type="button"
+            className={`tab-btn ${tab === "students" ? "active" : ""}`}
+            onClick={() => { setTab("students"); setMsg(""); setErr(""); }}
+          >
+            Студенты курса
           </button>
           <button
             type="button"
@@ -317,7 +449,11 @@ export function TeacherView({ courses, onCoursesChanged }) {
 
                 {selectedCourse && (
                   <div style={{ marginBottom: 14 }}>
-                    {selectedCourse.has_index_bundle ? (
+                    {selectedCourse.has_index_bundle && selectedCourse.index_stale ? (
+                      <span className="course-status-warn">
+                        Материалы изменены после сборки индекса — пересоберите индекс, иначе студенты получат старую версию
+                      </span>
+                    ) : selectedCourse.has_index_bundle ? (
                       <span className="quiz-result-badge ok" style={{ marginBottom: 0 }}>
                         <IconCheck size={14} />
                         Индекс готов ({selectedCourse.chunks_count} фрагм.)
@@ -392,6 +528,178 @@ export function TeacherView({ courses, onCoursesChanged }) {
           </>
         )}
 
+        {tab === "students" && (
+          <>
+            {remoteCourses.length === 0 ? (
+              <div className="empty-state">Сначала создайте курс во вкладке «Курсы и материалы».</div>
+            ) : (
+              <>
+                <div className="row-between" style={{ marginBottom: 14, flexWrap: "wrap" }}>
+                  <div className="field" style={{ marginBottom: 0, minWidth: 260 }}>
+                    <label>Курс</label>
+                    <select
+                      className="select"
+                      value={selectedId}
+                      onChange={(e) => setSelectedId(e.target.value)}
+                    >
+                      {remoteCourses.map((c) => (
+                        <option key={c.id} value={c.id}>{c.title} ({c.id})</option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                <div className="card">
+                  <div style={{ fontWeight: 700, marginBottom: 10 }}>Группы</div>
+                  <div className="row-gap" style={{ marginBottom: 12 }}>
+                    {(members.groups || []).length === 0 && (
+                      <span className="muted" style={{ fontSize: 13 }}>Группы пока не добавлены.</span>
+                    )}
+                    {(members.groups || []).map((g) => (
+                      <span className="chip selected group-chip" key={g.group}>
+                        <span>{g.group} ({g.students_count})</span>
+                        <button
+                          type="button"
+                          className="group-chip-del"
+                          title={`Убрать группу ${g.group}`}
+                          disabled={busy}
+                          onClick={() => handleRemoveGroup(g.group)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    ))}
+                  </div>
+                  <form className="row-gap" onSubmit={handleAddGroup}>
+                    <input
+                      className="input"
+                      style={{ maxWidth: 260 }}
+                      list="known-groups-list"
+                      value={groupInput}
+                      onChange={(e) => setGroupInput(e.target.value.toUpperCase())}
+                      placeholder="Номер группы, напр. РИ-340912"
+                    />
+                    <datalist id="known-groups-list">
+                      {allGroups.map((g) => (
+                        <option key={g.group} value={g.group}>
+                          {`${g.group} (${g.students_count})`}
+                        </option>
+                      ))}
+                    </datalist>
+                    <button type="submit" className="btn btn-primary" disabled={busy || !groupInput.trim()}>
+                      Добавить группу
+                    </button>
+                  </form>
+                </div>
+
+                <div className="card">
+                  <div style={{ fontWeight: 700, marginBottom: 10 }}>Добавить студента</div>
+                  <form className="row-gap" style={{ marginBottom: 12 }} onSubmit={handleSearchStudents}>
+                    <input
+                      className="input"
+                      style={{ flex: 1, minWidth: 220 }}
+                      value={studentQuery}
+                      onChange={(e) => setStudentQuery(e.target.value)}
+                      placeholder="Поиск по логину, ФИО или группе"
+                    />
+                    <button type="submit" className="btn" disabled={busy}>
+                      Найти
+                    </button>
+                  </form>
+
+                  {hasSearched && searchResults.length === 0 && (
+                    <div className="muted" style={{ fontSize: 13, marginBottom: 12 }}>
+                      Студенты по запросу не найдены.
+                    </div>
+                  )}
+
+                  {searchResults.length > 0 && (
+                    <div style={{ marginBottom: 14 }}>
+                      {searchResults.map((s) => {
+                        const already = memberIds.has(s.id) || anyAccessIds.has(s.id);
+                        return (
+                          <div className="member-row" key={s.id}>
+                            <div>
+                              <strong style={{ fontSize: 13.5 }}>{s.full_name || s.username}</strong>
+                              <div className="muted" style={{ fontSize: 12 }}>
+                                {s.username}{s.academic_group ? ` · ${s.academic_group}` : " · группа не указана"}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={busy || already}
+                              onClick={() => handleAddSingleStudent(s)}
+                            >
+                              {already ? "Уже на курсе" : "Добавить"}
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <form onSubmit={handleAddBulkUsernames}>
+                    <div className="field" style={{ marginBottom: 8 }}>
+                      <label>Логины списком (через запятую или с новой строки)</label>
+                      <textarea
+                        className="textarea"
+                        rows={2}
+                        value={bulkUsernames}
+                        onChange={(e) => setBulkUsernames(e.target.value)}
+                        placeholder="ivanov, petrov"
+                      />
+                    </div>
+                    <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !bulkUsernames.trim()}>
+                      Добавить по логинам
+                    </button>
+                  </form>
+                </div>
+
+                <div className="card">
+                  <div style={{ fontWeight: 700, marginBottom: 10 }}>
+                    Студенты с доступом ({(members.students || []).length})
+                  </div>
+                  {(members.students || []).length === 0 && (
+                    <div className="muted" style={{ fontSize: 13 }}>
+                      Пока ни один студент не записан на курс.
+                    </div>
+                  )}
+                  {(members.students || []).map((s) => {
+                    const sources = [];
+                    if (s.direct) sources.push("лично");
+                    for (const g of s.via_groups || []) sources.push(`через группу ${g}`);
+                    return (
+                      <div className="member-row" key={s.id}>
+                        <div>
+                          <strong style={{ fontSize: 13.5 }}>{s.full_name || s.username}</strong>
+                          <div className="muted" style={{ fontSize: 12 }}>
+                            {s.username}
+                            {s.academic_group ? ` · ${s.academic_group}` : " · группа не указана"}
+                            {sources.length ? ` · ${sources.join(", ")}` : ""}
+                          </div>
+                        </div>
+                        {s.direct ? (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-danger"
+                            disabled={busy}
+                            onClick={() => handleRemoveMember(s)}
+                          >
+                            Убрать
+                          </button>
+                        ) : (
+                          <span className="muted" style={{ fontSize: 12 }}>доступ через группу</span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </>
+        )}
+
         {tab === "quiz" && (
           <>
             <div className="row-between" style={{ marginBottom: 14, flexWrap: "wrap" }}>
@@ -461,9 +769,14 @@ export function TeacherView({ courses, onCoursesChanged }) {
                       type="button"
                       className="btn btn-sm"
                       onClick={async () => {
-                        await api.teacherPatchQuestion(q.id, { is_approved: !q.is_approved });
-                        setQuestions(await api.quizQuestions(selectedId, null, true));
-                        await onCoursesChanged();
+                        try {
+                          await api.teacherPatchQuestion(q.id, { is_approved: !q.is_approved });
+                          setQuestions(await api.quizQuestions(selectedId, null, true));
+                          await onCoursesChanged();
+                          notify("ok", q.is_approved ? "Вопрос переведён в черновики." : "Вопрос одобрен.");
+                        } catch (e2) {
+                          notify("err", `Не удалось обновить вопрос: ${e2.message}`);
+                        }
                       }}
                     >
                       <IconCheck size={14} />
@@ -473,9 +786,14 @@ export function TeacherView({ courses, onCoursesChanged }) {
                       type="button"
                       className="btn btn-sm btn-danger"
                       onClick={async () => {
-                        await api.teacherDeleteQuestion(q.id);
-                        setQuestions(await api.quizQuestions(selectedId, null, true));
-                        await onCoursesChanged();
+                        try {
+                          await api.teacherDeleteQuestion(q.id);
+                          setQuestions(await api.quizQuestions(selectedId, null, true));
+                          await onCoursesChanged();
+                          notify("ok", "Вопрос удалён.");
+                        } catch (e2) {
+                          notify("err", `Не удалось удалить вопрос: ${e2.message}`);
+                        }
                       }}
                     >
                       <IconTrash size={14} />
